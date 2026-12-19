@@ -1,0 +1,6 @@
+{
+  "name": "Trade Tracker",
+  "description": "Multi-device trading analysis platform with real market data, TradingView Lightweight Charts, deterministic technical and Smart Money Concepts analysis, Gemini commentary, trade journal, and Firebase sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

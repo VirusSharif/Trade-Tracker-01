@@ -1,0 +1,55 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-terminal-bg: #080a0f;
+  --color-terminal-surface: #0e1118;
+  --color-terminal-elevated: #141923;
+  --color-terminal-border: #1e2533;
+  --color-terminal-muted: #8b95a7;
+  --color-terminal-text: #e6eaf2;
+
+  --color-bull: #10b981;
+  --color-bull-soft: rgba(16, 185, 129, 0.14);
+  --color-bear: #ef4444;
+  --color-bear-soft: rgba(239, 68, 68, 0.14);
+  --color-neutral-signal: #eab308;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #080a0f;
+    color: #e6eaf2;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+    overflow-x: hidden;
+  }
+
+  /* Subtle dark scrollbars matching trading terminals */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #080a0f;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #232b3b;
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #333e54;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.safe-pb {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}

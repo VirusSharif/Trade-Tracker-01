@@ -1,0 +1,412 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global primitive helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSymbol(symbol) {
+      return symbol is string && symbol.size() >= 3 && symbol.size() <= 20 && symbol.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidTimeframe(tf) {
+      return tf in ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp;
+    }
+
+    function isValidNumber(val) {
+      return (val is int || val is float) && val >= -1000000000000 && val <= 1000000000000;
+    }
+
+    function isPositiveNumber(val) {
+      return (val is int || val is float) && val > 0 && val <= 1000000000000;
+    }
+
+    function isNonNegativeNumber(val) {
+      return (val is int || val is float) && val >= 0 && val <= 1000000000000;
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'displayName',
+        'defaultTimeframe',
+        'defaultSymbol',
+        'showVolume',
+        'showEma20',
+        'showEma50',
+        'showEma200',
+        'showRsi',
+        'showSmc',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'photoURL',
+        'defaultTimeframe',
+        'defaultSymbol',
+        'showVolume',
+        'showEma20',
+        'showEma50',
+        'showEma200',
+        'showRsi',
+        'showSmc',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+      && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+      && isValidTimeframe(data.defaultTimeframe)
+      && isValidSymbol(data.defaultSymbol)
+      && data.showVolume is bool
+      && data.showEma20 is bool
+      && data.showEma50 is bool
+      && data.showEma200 is bool
+      && data.showRsi is bool
+      && data.showSmc is bool
+      && isValidTimestamp(data.createdAt)
+      && isValidTimestamp(data.updatedAt);
+    }
+
+    // Validation Blueprint: UserPrivateInfo (PII isolation)
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 254 && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+      && isValidTimestamp(data.createdAt)
+      && isValidTimestamp(data.updatedAt);
+    }
+
+    // Validation Blueprint: WatchlistItem
+    function isValidWatchlistItem(data, userId, symbol) {
+      return data.keys().hasAll(['uid', 'symbol', 'note', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'symbol', 'note', 'createdAt', 'updatedAt'])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && isValidSymbol(data.symbol) && data.symbol == symbol
+      && data.note is string && data.note.size() <= 240
+      && isValidTimestamp(data.createdAt)
+      && isValidTimestamp(data.updatedAt);
+    }
+
+    // Validation Blueprint: JournalEntry
+    function isValidJournalEntry(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'symbol',
+        'direction',
+        'status',
+        'timeframe',
+        'entryPrice',
+        'stopLoss',
+        'takeProfit',
+        'quantity',
+        'pnl',
+        'strategy',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'symbol',
+        'direction',
+        'status',
+        'timeframe',
+        'entryPrice',
+        'stopLoss',
+        'takeProfit',
+        'exitPrice',
+        'quantity',
+        'pnl',
+        'strategy',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && isValidSymbol(data.symbol)
+      && data.direction in ['LONG', 'SHORT']
+      && data.status in ['OPEN', 'CLOSED']
+      && isValidTimeframe(data.timeframe)
+      && isPositiveNumber(data.entryPrice)
+      && isNonNegativeNumber(data.stopLoss)
+      && isNonNegativeNumber(data.takeProfit)
+      && (!('exitPrice' in data) || isNonNegativeNumber(data.exitPrice))
+      && isPositiveNumber(data.quantity)
+      && isValidNumber(data.pnl)
+      && data.strategy is string && data.strategy.size() <= 60
+      && data.notes is string && data.notes.size() <= 1200
+      && isValidTimestamp(data.createdAt)
+      && isValidTimestamp(data.updatedAt);
+    }
+
+    // Validation Blueprint: SavedSignal
+    function isValidSavedSignal(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'symbol',
+        'timeframe',
+        'action',
+        'entryPrice',
+        'stopLoss',
+        'tp1',
+        'tp2',
+        'tp3',
+        'riskReward',
+        'source',
+        'summary',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'symbol',
+        'timeframe',
+        'action',
+        'entryPrice',
+        'stopLoss',
+        'tp1',
+        'tp2',
+        'tp3',
+        'riskReward',
+        'source',
+        'summary',
+        'createdAt'
+      ])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && isValidSymbol(data.symbol)
+      && isValidTimeframe(data.timeframe)
+      && data.action in ['BUY', 'SELL', 'WAIT']
+      && isNonNegativeNumber(data.entryPrice)
+      && isNonNegativeNumber(data.stopLoss)
+      && isNonNegativeNumber(data.tp1)
+      && isNonNegativeNumber(data.tp2)
+      && isNonNegativeNumber(data.tp3)
+      && isNonNegativeNumber(data.riskReward)
+      && data.source is string && data.source.size() >= 1 && data.source.size() <= 80
+      && data.summary is string && data.summary.size() <= 800
+      && isValidTimestamp(data.createdAt);
+    }
+
+    // Validation Blueprint: ChartDrawing
+    function isValidChartDrawing(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'symbol',
+        'timeframe',
+        'kind',
+        'startTime',
+        'startPrice',
+        'endTime',
+        'endPrice',
+        'color',
+        'label',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'symbol',
+        'timeframe',
+        'kind',
+        'startTime',
+        'startPrice',
+        'endTime',
+        'endPrice',
+        'color',
+        'label',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && data.uid == request.auth.uid
+      && isValidSymbol(data.symbol)
+      && isValidTimeframe(data.timeframe)
+      && data.kind in ['trendline', 'horizontal']
+      && isNonNegativeNumber(data.startTime)
+      && isPositiveNumber(data.startPrice)
+      && isNonNegativeNumber(data.endTime)
+      && isPositiveNumber(data.endPrice)
+      && data.color is string && data.color.size() == 7 && data.color.matches('^#[0-9a-fA-F]{6}$')
+      && data.label is string && data.label.size() <= 60
+      && isValidTimestamp(data.createdAt)
+      && isValidTimestamp(data.updatedAt);
+    }
+
+    // /users/{userId}
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'defaultTimeframe',
+          'defaultSymbol',
+          'showVolume',
+          'showEma20',
+          'showEma50',
+          'showEma200',
+          'showRsi',
+          'showSmc',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Isolated PII subcollection: /users/{userId}/private/info
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && isOwner(userId);
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && docId == 'info';
+      }
+
+      // /users/{userId}/watchlist/{symbol}
+      match /watchlist/{symbol} {
+        allow get: if isValidId(userId) && isValidSymbol(symbol) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidSymbol(symbol)
+          && isValidWatchlistItem(incoming(), userId, symbol)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidSymbol(symbol)
+          && isValidWatchlistItem(incoming(), userId, symbol)
+          && incoming().uid == existing().uid
+          && incoming().symbol == existing().symbol
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidSymbol(symbol);
+      }
+
+      // /users/{userId}/journal/{entryId}
+      match /journal/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidJournalEntry(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidJournalEntry(incoming(), userId)
+          && existing().status == 'OPEN'
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().status == 'OPEN' && incoming().diff(existing()).affectedKeys().hasOnly([
+              'symbol', 'direction', 'timeframe', 'entryPrice', 'stopLoss', 'takeProfit', 'quantity', 'pnl', 'strategy', 'notes', 'updatedAt'
+            ]))
+            ||
+            (incoming().status == 'CLOSED' && 'exitPrice' in incoming() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'exitPrice', 'pnl', 'notes', 'updatedAt'
+            ]))
+          );
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(entryId);
+      }
+
+      // /users/{userId}/signals/{signalId}
+      match /signals/{signalId} {
+        allow get: if isValidId(userId) && isValidId(signalId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(signalId)
+          && isValidSavedSignal(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(signalId);
+      }
+
+      // /users/{userId}/drawings/{drawingId}
+      match /drawings/{drawingId} {
+        allow get: if isValidId(userId) && isValidId(drawingId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(drawingId)
+          && isValidChartDrawing(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(drawingId)
+          && isValidChartDrawing(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().symbol == existing().symbol
+          && incoming().timeframe == existing().timeframe
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'startTime', 'startPrice', 'endTime', 'endPrice', 'color', 'label', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(drawingId);
+      }
+    }
+  }
+}
