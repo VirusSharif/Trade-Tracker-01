@@ -340,6 +340,30 @@ export interface SignalLifecycleState {
   history: SignalLifecycleEvent[];
 }
 
+export interface PositionOverlayState {
+  signalId: string;
+  symbol: string;
+  displaySymbol?: string;
+  timeframe: Timeframe;
+  direction: 'LONG' | 'SHORT';
+  entryPrice: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  rr1: number;
+  rr2: number;
+  rr3: number;
+  signalCandleTime: number; // Unix seconds (UTC) of the signal generation candle
+  projectionBars: number; // Number of future candles the box extends (~20)
+  visible: boolean;
+  lifecycleStatus?: SignalLifecycleStatus;
+  tp1Hit?: boolean;
+  tp2Hit?: boolean;
+  tp3Hit?: boolean;
+  slHit?: boolean;
+}
+
 export interface SignalSetup {
   id?: string;
   action: 'BUY' | 'SELL' | 'WAIT';
@@ -358,6 +382,7 @@ export interface SignalSetup {
   bearishConfluences: number;
   totalChecks: number;
   generatedAt: number;
+  signalCandleTime?: number; // Exact Unix seconds of the candle at signal generation
   rationale: string;
   waitReason?: string;
   checklist: ConfirmationCheck[];

@@ -41,6 +41,7 @@ export interface SignalGenerationInput {
   ssl: PriceLevel[];
   liquiditySweeps: LiquiditySweep[];
   generatedAt?: number;
+  signalCandleTime?: number;
 }
 
 export function evaluateConfluenceChecklist(input: SignalGenerationInput): ConfirmationCheck[] {
@@ -313,6 +314,7 @@ export function generateTradeSignal(input: SignalGenerationInput): SignalSetup {
     bearishConfluences,
     totalChecks,
     generatedAt,
+    signalCandleTime: input.signalCandleTime,
     rationale,
     waitReason,
     checklist,

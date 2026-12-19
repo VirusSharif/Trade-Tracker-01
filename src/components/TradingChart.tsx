@@ -15,7 +15,6 @@ import {
 import {
   Eye,
   EyeOff,
-  Layers,
   Maximize2,
   Minimize2,
   Minus,
@@ -37,11 +36,22 @@ import type {
 import { TIMEFRAMES } from '../lib/markets';
 import { formatPrice, pricePrecision } from '../lib/formatters';
 import {
-  computePositionBoxGeometry,
+  buildPositionOverlayState,
+  DEFAULT_PROJECTION_BARS,
   isEligiblePositionSignal,
-  type PositionBoxGeometry,
-  PositionBoxSvg,
-} from './PositionBoxOverlay';
+  PositionBoxPrimitive,
+} from '../lib/engines/positionBoxPrimitive';
+import {
+  areAllIndicatorsHidden,
+  countVisibleIndicators,
+  DEFAULT_INDICATOR_VISIBILITY,
+  DEFAULT_POSITION_BOX_VISIBILITY,
+  type IndicatorVisibility,
+  type IndicatorVisibilityKey,
+  type PositionBoxVisibility,
+  type PositionBoxVisibilityKey,
+} from '../types/visibility';
+import { IndicatorVisibilityPanel } from './IndicatorVisibilityPanel';
 
 type DrawingTool = 'cursor' | 'trendline' | 'horizontal';
 
@@ -69,15 +79,23 @@ interface TradingChartProps {
   showPositionBox?: boolean;
   onTogglePositionBox?: () => void;
   onRemovePositionBox?: () => void;
+  indicatorVisibility?: IndicatorVisibility;
+  positionVisibility?: PositionBoxVisibility;
+  onToggleIndicator?: (key: IndicatorVisibilityKey) => void;
+  onShowAllIndicators?: () => void;
+  onHideAllIndicators?: () => void;
+  onResetIndicatorsToDefault?: () => void;
+  onTogglePositionControl?: (key: PositionBoxVisibilityKey) => void;
   compact?: boolean;
 }
 
 interface OverlayGeometry {
   fvgs: { x1: number; y1: number; y2: number; w: number; dir: 'bullish' | 'bearish'; inverted: boolean }[];
+  ifvgs: { x1: number; y1: number; y2: number; w: number; dir: 'bullish' | 'bearish' }[];
   obs: { x1: number; y1: number; y2: number; w: number; dir: 'bullish' | 'bearish' }[];
+  structureLines: { x1: number; x2: number; y: number; type: 'BOS' | 'CHoCH'; dir: 'bullish' | 'bearish'; color: string }[];
   trendLines: { x1: number; y1: number; x2: number; y2: number; color: string; dashed?: boolean; label?: string; id?: string }[];
   draftLine: { x1: number; y1: number; x2: number; y2: number } | null;
-  positionBox: PositionBoxGeometry | null;
 }
 
 export const TradingChart: React.FC<TradingChartProps> = ({
@@ -104,9 +122,39 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   showPositionBox = false,
   onTogglePositionBox,
   onRemovePositionBox,
+  indicatorVisibility,
+  positionVisibility,
+  onToggleIndicator,
+  onShowAllIndicators,
+  onHideAllIndicators,
+  onResetIndicatorsToDefault,
+  onTogglePositionControl,
   compact = false,
 }) => {
   const shownSymbol = displaySymbol || symbol;
+  const indVis: IndicatorVisibility = indicatorVisibility ?? {
+    ...DEFAULT_INDICATOR_VISIBILITY,
+    volume: showVolume,
+    ema20: showEma20,
+    ema50: showEma50,
+    ema200: showEma200,
+    rsi: showRsi,
+    fvg: showSmc,
+    ifvg: showSmc,
+    bullishOb: showSmc,
+    bearishOb: showSmc,
+    bsl: showSmc,
+    ssl: showSmc,
+    supports: showSmc,
+    resistances: showSmc,
+    trendLines: showSmc,
+    bos: showSmc,
+    choch: showSmc,
+  };
+  const posVis: PositionBoxVisibility = positionVisibility ?? DEFAULT_POSITION_BOX_VISIBILITY;
+  const visibleIndCount = countVisibleIndicators(indVis);
+  const allIndHidden = areAllIndicatorsHidden(indVis);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mainChartElRef = useRef<HTMLDivElement | null>(null);
   const rsiChartElRef = useRef<HTMLDivElement | null>(null);
@@ -119,6 +167,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const ema200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const rsiSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const positionPrimitiveRef = useRef<PositionBoxPrimitive | null>(null);
+  const recomputeOverlayRef = useRef<() => void>(() => {});
+  const lastCenteredSignalIdRef = useRef<string | null>(null);
   const syncingRef = useRef(false);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -129,16 +180,35 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [chartDims, setChartDims] = useState({ width: 0, height: 0 });
   const [overlay, setOverlay] = useState<OverlayGeometry>({
     fvgs: [],
+    ifvgs: [],
     obs: [],
+    structureLines: [],
     trendLines: [],
     draftLine: null,
-    positionBox: null,
   });
   const [showOverlayMenu, setShowOverlayMenu] = useState(false);
 
   const hasEligiblePosition = useMemo(
     () => isEligiblePositionSignal(positionSignal, symbol),
     [positionSignal, symbol]
+  );
+
+  const isPositionDirectionVisible =
+    hasEligiblePosition &&
+    (positionSignal?.action === 'BUY' ? posVis.showLongBox : posVis.showShortBox);
+
+  // Dedicated Position Overlay State derived strictly from verified AI signal values
+  // Completely protected from Hide All Indicators!
+  const positionOverlay = useMemo(
+    () =>
+      buildPositionOverlayState(
+        positionSignal,
+        symbol,
+        candles,
+        Boolean(showPositionBox && isPositionDirectionVisible),
+        DEFAULT_PROJECTION_BARS
+      ),
+    [positionSignal, symbol, candles, showPositionBox, isPositionDirectionVisible]
   );
 
   const symbolDrawings = useMemo(
@@ -162,57 +232,111 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const timeScale = chart.timeScale();
     const nextFvgs: OverlayGeometry['fvgs'] = [];
+    const nextIfvgs: OverlayGeometry['ifvgs'] = [];
     const nextObs: OverlayGeometry['obs'] = [];
+    const nextStructureLines: OverlayGeometry['structureLines'] = [];
     const nextLines: OverlayGeometry['trendLines'] = [];
 
-    if (showSmc && analysis) {
-      for (const f of [...analysis.smc.activeBullishFvgs, ...analysis.smc.activeBearishFvgs]) {
-        const x1Raw = timeScale.timeToCoordinate(f.startTime as Time);
-        const yTop = series.priceToCoordinate(f.top);
-        const yBot = series.priceToCoordinate(f.bottom);
-        if (yTop === null || yBot === null) continue;
-        const x1 = x1Raw !== null ? Math.max(0, x1Raw) : 0;
-        const w = Math.max(12, width - x1 - 56);
-        nextFvgs.push({
-          x1,
-          y1: Math.min(yTop, yBot),
-          y2: Math.max(yTop, yBot),
-          w,
-          dir: f.direction,
-          inverted: f.inverted,
-        });
+    if (analysis) {
+      if (indVis.fvg) {
+        for (const f of [...analysis.smc.activeBullishFvgs, ...analysis.smc.activeBearishFvgs]) {
+          const x1Raw = timeScale.timeToCoordinate(f.startTime as Time);
+          const yTop = series.priceToCoordinate(f.top);
+          const yBot = series.priceToCoordinate(f.bottom);
+          if (yTop === null || yBot === null) continue;
+          const x1 = x1Raw !== null ? Math.max(0, x1Raw) : 0;
+          const w = Math.max(12, width - x1 - 56);
+          nextFvgs.push({
+            x1,
+            y1: Math.min(yTop, yBot),
+            y2: Math.max(yTop, yBot),
+            w,
+            dir: f.direction,
+            inverted: f.inverted,
+          });
+        }
       }
 
-      for (const ob of analysis.smc.orderBlocks) {
-        const x1Raw = timeScale.timeToCoordinate(ob.time as Time);
-        const yTop = series.priceToCoordinate(ob.top);
-        const yBot = series.priceToCoordinate(ob.bottom);
-        if (yTop === null || yBot === null) continue;
-        const x1 = x1Raw !== null ? Math.max(0, x1Raw) : 0;
-        const w = Math.max(20, width - x1 - 56);
-        nextObs.push({
-          x1,
-          y1: Math.min(yTop, yBot),
-          y2: Math.max(yTop, yBot),
-          w,
-          dir: ob.direction,
-        });
+      if (indVis.ifvg) {
+        for (const f of analysis.smc.ifvgs) {
+          const x1Raw = timeScale.timeToCoordinate((f.inversionTime ?? f.startTime) as Time);
+          const yTop = series.priceToCoordinate(f.top);
+          const yBot = series.priceToCoordinate(f.bottom);
+          if (yTop === null || yBot === null) continue;
+          const x1 = x1Raw !== null ? Math.max(0, x1Raw) : 0;
+          const w = Math.max(16, width - x1 - 56);
+          nextIfvgs.push({
+            x1,
+            y1: Math.min(yTop, yBot),
+            y2: Math.max(yTop, yBot),
+            w,
+            dir: f.direction,
+          });
+        }
       }
 
-      for (const tl of analysis.trendLines) {
-        const x1 = timeScale.timeToCoordinate(tl.startTime as Time);
-        const y1 = series.priceToCoordinate(tl.startPrice);
-        const x2 = timeScale.timeToCoordinate(tl.endTime as Time);
-        const y2 = series.priceToCoordinate(tl.endPrice);
-        if (x1 === null || y1 === null || x2 === null || y2 === null) continue;
-        nextLines.push({
-          x1,
-          y1,
-          x2,
-          y2,
-          color: tl.direction === 'ascending' ? 'rgba(16, 185, 129, 0.75)' : 'rgba(239, 68, 68, 0.75)',
-          dashed: true,
-        });
+      if (indVis.bullishOb || indVis.bearishOb) {
+        for (const ob of analysis.smc.orderBlocks) {
+          if (ob.direction === 'bullish' && !indVis.bullishOb) continue;
+          if (ob.direction === 'bearish' && !indVis.bearishOb) continue;
+          const x1Raw = timeScale.timeToCoordinate(ob.time as Time);
+          const yTop = series.priceToCoordinate(ob.top);
+          const yBot = series.priceToCoordinate(ob.bottom);
+          if (yTop === null || yBot === null) continue;
+          const x1 = x1Raw !== null ? Math.max(0, x1Raw) : 0;
+          const w = Math.max(20, width - x1 - 56);
+          nextObs.push({
+            x1,
+            y1: Math.min(yTop, yBot),
+            y2: Math.max(yTop, yBot),
+            w,
+            dir: ob.direction,
+          });
+        }
+      }
+
+      if (indVis.trendLines) {
+        for (const tl of analysis.trendLines) {
+          const x1 = timeScale.timeToCoordinate(tl.startTime as Time);
+          const y1 = series.priceToCoordinate(tl.startPrice);
+          const x2 = timeScale.timeToCoordinate(tl.endTime as Time);
+          const y2 = series.priceToCoordinate(tl.endPrice);
+          if (x1 === null || y1 === null || x2 === null || y2 === null) continue;
+          nextLines.push({
+            x1,
+            y1,
+            x2,
+            y2,
+            color: tl.direction === 'ascending' ? 'rgba(16, 185, 129, 0.75)' : 'rgba(239, 68, 68, 0.75)',
+            dashed: true,
+          });
+        }
+      }
+
+      if (indVis.bos || indVis.choch) {
+        for (const ev of analysis.marketStructure.events.slice(-6)) {
+          if (ev.type === 'BOS' && !indVis.bos) continue;
+          if (ev.type === 'CHoCH' && !indVis.choch) continue;
+          const y = series.priceToCoordinate(ev.price);
+          const x1Raw = timeScale.timeToCoordinate(ev.brokenLevelTime as Time);
+          const x2Raw = timeScale.timeToCoordinate(ev.time as Time);
+          if (y === null || x2Raw === null) continue;
+          const x1 = x1Raw !== null ? Math.max(0, x1Raw) : Math.max(0, x2Raw - 60);
+          if (x2Raw < 0 || x1 > width - 50) continue;
+          nextStructureLines.push({
+            x1,
+            x2: Math.min(x2Raw, width - 58),
+            y,
+            type: ev.type,
+            dir: ev.direction,
+            color:
+              ev.type === 'CHoCH'
+                ? '#e879f9'
+                : ev.direction === 'bullish'
+                  ? '#38bdf8'
+                  : '#fb923c',
+          });
+        }
       }
     }
 
@@ -256,33 +380,33 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    const positionBox =
-      showPositionBox && hasEligiblePosition
-        ? computePositionBoxGeometry({
-            chart,
-            series,
-            signal: positionSignal,
-            activeSymbol: symbol,
-            candles,
-            chartWidth: width,
-            chartHeight: height,
-          })
-        : null;
-
-    setOverlay({ fvgs: nextFvgs, obs: nextObs, trendLines: nextLines, draftLine, positionBox });
+    setOverlay({
+      fvgs: nextFvgs,
+      ifvgs: nextIfvgs,
+      obs: nextObs,
+      structureLines: nextStructureLines,
+      trendLines: nextLines,
+      draftLine,
+    });
   }, [
     analysis,
-    showSmc,
+    indVis.fvg,
+    indVis.ifvg,
+    indVis.bullishOb,
+    indVis.bearishOb,
+    indVis.trendLines,
+    indVis.bos,
+    indVis.choch,
     symbolDrawings,
     tool,
     pendingPoint,
     hoverPoint,
-    showPositionBox,
-    hasEligiblePosition,
-    positionSignal,
     symbol,
-    candles,
   ]);
+
+  useEffect(() => {
+    recomputeOverlayRef.current = recomputeOverlay;
+  }, [recomputeOverlay]);
 
   // Initialize main candlestick chart
   useEffect(() => {
@@ -325,6 +449,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       wickUpColor: '#10b981',
       wickDownColor: '#ef4444',
     });
+
+    // Attach native TradingView Lightweight Charts v5 Series Primitive for shaded LONG/SHORT Position Box
+    const positionPrimitive = new PositionBoxPrimitive();
+    candleSeries.attachPrimitive(positionPrimitive);
+    positionPrimitiveRef.current = positionPrimitive;
 
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
@@ -381,11 +510,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
 
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (syncingRef.current || !range || !rsiChartRef.current) return;
-      syncingRef.current = true;
-      rsiChartRef.current.timeScale().setVisibleLogicalRange(range);
-      syncingRef.current = false;
-      recomputeOverlay();
+      if (!syncingRef.current && range && rsiChartRef.current) {
+        syncingRef.current = true;
+        rsiChartRef.current.timeScale().setVisibleLogicalRange(range);
+        syncingRef.current = false;
+      }
+      recomputeOverlayRef.current();
     });
 
     const ro = new ResizeObserver(() => {
@@ -394,21 +524,29 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         width: mainChartElRef.current.clientWidth,
         height: mainChartElRef.current.clientHeight,
       });
-      recomputeOverlay();
+      recomputeOverlayRef.current();
     });
     ro.observe(el);
 
     return () => {
       ro.disconnect();
+      if (positionPrimitiveRef.current) {
+        try {
+          candleSeries.detachPrimitive(positionPrimitiveRef.current);
+        } catch {
+          // chart already removing
+        }
+        positionPrimitiveRef.current = null;
+      }
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
     };
   }, []);
 
-  // Initialize / tear down RSI oscillator pane
+  // Initialize / tear down RSI oscillator pane (visual only — RSI calculation always runs!)
   useEffect(() => {
-    if (!showRsi || compact) {
+    if (!indVis.rsi || compact) {
       if (rsiChartRef.current) {
         rsiChartRef.current.remove();
         rsiChartRef.current = null;
@@ -469,7 +607,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       syncingRef.current = true;
       chartRef.current.timeScale().setVisibleLogicalRange(range);
       syncingRef.current = false;
-      recomputeOverlay();
+      recomputeOverlayRef.current();
     });
 
     const ro = new ResizeObserver(() => {
@@ -487,9 +625,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       rsiChartRef.current = null;
       rsiSeriesRef.current = null;
     };
-  }, [showRsi, compact]);
+  }, [indVis.rsi, compact]);
 
-  // Populate series data
+  // Populate series data ONLY when market data / analysis changes (never re-runs on visibility toggle!)
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
@@ -521,47 +659,56 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }))
     );
 
-    if (showVolume) {
-      volumeSeries.setData(
-        candles.map((c) => ({
-          time: c.time as Time,
-          value: c.volume,
-          color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
-        }))
-      );
-    } else {
-      volumeSeries.setData([]);
-    }
+    volumeSeries.setData(
+      candles.map((c) => ({
+        time: c.time as Time,
+        value: c.volume,
+        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+      }))
+    );
 
     ema20Series.setData(
-      showEma20 && analysis
-        ? analysis.emaSeries.ema20.map((p) => ({ time: p.time as Time, value: p.value }))
-        : []
+      analysis ? analysis.emaSeries.ema20.map((p) => ({ time: p.time as Time, value: p.value })) : []
     );
     ema50Series.setData(
-      showEma50 && analysis
-        ? analysis.emaSeries.ema50.map((p) => ({ time: p.time as Time, value: p.value }))
-        : []
+      analysis ? analysis.emaSeries.ema50.map((p) => ({ time: p.time as Time, value: p.value })) : []
     );
     ema200Series.setData(
-      showEma200 && analysis
-        ? analysis.emaSeries.ema200.map((p) => ({ time: p.time as Time, value: p.value }))
-        : []
+      analysis ? analysis.emaSeries.ema200.map((p) => ({ time: p.time as Time, value: p.value })) : []
     );
 
     if (rsiSeriesRef.current && analysis) {
       rsiSeriesRef.current.setData(analysis.rsiSeries.map((p) => ({ time: p.time as Time, value: p.value })));
     }
 
-    recomputeOverlay();
-  }, [candles, analysis, showVolume, showEma20, showEma50, showEma200, precision, recomputeOverlay]);
+    recomputeOverlayRef.current();
+  }, [candles, analysis, precision]);
 
-  // Fit content on symbol/timeframe change
+  // Zero-cost rendering visibility toggles (never recalculates indicators or fetches market data!)
+  useEffect(() => {
+    volumeSeriesRef.current?.applyOptions({ visible: indVis.volume });
+    ema20SeriesRef.current?.applyOptions({ visible: indVis.ema20 });
+    ema50SeriesRef.current?.applyOptions({ visible: indVis.ema50 });
+    ema200SeriesRef.current?.applyOptions({ visible: indVis.ema200 });
+  }, [indVis.volume, indVis.ema20, indVis.ema50, indVis.ema200]);
+
+  // Fit content on symbol/timeframe change (preserving future projection space when a Position Box is active)
   useEffect(() => {
     setPendingPoint(null);
     const id = window.setTimeout(() => {
-      chartRef.current?.timeScale().fitContent();
-      recomputeOverlay();
+      const chart = chartRef.current;
+      if (!chart) return;
+      if (positionPrimitiveRef.current?.getActivePosition() && candles.length > 0) {
+        const len = candles.length;
+        chart.timeScale().applyOptions({ rightOffset: DEFAULT_PROJECTION_BARS + 4 });
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(0, len - 95),
+          to: len + DEFAULT_PROJECTION_BARS + 4,
+        });
+      } else {
+        chart.timeScale().fitContent();
+      }
+      recomputeOverlayRef.current();
     }, 60);
     return () => window.clearTimeout(id);
   }, [symbol, timeframe]);
@@ -592,23 +739,31 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       priceLinesRef.current.push(pl);
     };
 
-    if (showSmc && analysis) {
-      for (const r of analysis.levels.resistances.slice(0, 2)) {
-        addLine(r.price, 'rgba(239, 68, 68, 0.65)', 'RES', LineStyle.Dotted);
+    if (analysis) {
+      if (indVis.resistances) {
+        for (const r of analysis.levels.resistances.slice(0, 2)) {
+          addLine(r.price, 'rgba(239, 68, 68, 0.65)', 'RES', LineStyle.Dotted);
+        }
       }
-      for (const s of analysis.levels.supports.slice(0, 2)) {
-        addLine(s.price, 'rgba(16, 185, 129, 0.65)', 'SUP', LineStyle.Dotted);
+      if (indVis.supports) {
+        for (const s of analysis.levels.supports.slice(0, 2)) {
+          addLine(s.price, 'rgba(16, 185, 129, 0.65)', 'SUP', LineStyle.Dotted);
+        }
       }
-      for (const l of analysis.smc.buySideLiquidity.slice(0, 1)) {
-        addLine(l.price, 'rgba(245, 158, 11, 0.75)', 'BSL', LineStyle.Dashed);
+      if (indVis.bsl) {
+        for (const l of analysis.smc.buySideLiquidity.slice(0, 1)) {
+          addLine(l.price, 'rgba(245, 158, 11, 0.75)', 'BSL', LineStyle.Dashed);
+        }
       }
-      for (const l of analysis.smc.sellSideLiquidity.slice(0, 1)) {
-        addLine(l.price, 'rgba(56, 189, 248, 0.75)', 'SSL', LineStyle.Dashed);
+      if (indVis.ssl) {
+        for (const l of analysis.smc.sellSideLiquidity.slice(0, 1)) {
+          addLine(l.price, 'rgba(56, 189, 248, 0.75)', 'SSL', LineStyle.Dashed);
+        }
       }
     }
 
-    // Native right-axis labels for active Position Box signal (strict symbol match!)
-    if (showPositionBox && isEligiblePositionSignal(positionSignal, symbol)) {
+    // Native right-axis labels for active Position Box signal (strictly independent of Hide All Indicators!)
+    if (showPositionBox && isPositionDirectionVisible && isEligiblePositionSignal(positionSignal, symbol)) {
       const addPosLine = (price: number, color: string, title: string, style: LineStyle, lineWidth: 1 | 2) => {
         const pl = candleSeries.createPriceLine({
           price,
@@ -620,15 +775,74 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         });
         priceLinesRef.current.push(pl);
       };
-      addPosLine(positionSignal.entryPrice, '#38bdf8', 'ENTRY', LineStyle.Solid, 1);
-      addPosLine(positionSignal.stopLoss, '#ef4444', 'SL', LineStyle.Solid, 1);
-      addPosLine(positionSignal.tp1, '#22c55e', 'TP1', LineStyle.Dashed, 1);
-      addPosLine(positionSignal.tp2, '#10b981', 'TP2', LineStyle.Dashed, 1);
-      addPosLine(positionSignal.tp3, '#4ade80', 'TP3', LineStyle.Solid, 1);
+      if (posVis.showEntryLine) addPosLine(positionSignal.entryPrice, '#38bdf8', 'ENTRY', LineStyle.Solid, 1);
+      if (posVis.showSlLine) addPosLine(positionSignal.stopLoss, '#ef4444', 'SL', LineStyle.Solid, 1);
+      if (posVis.showTp1Line) addPosLine(positionSignal.tp1, '#22c55e', 'TP1', LineStyle.Dashed, 1);
+      if (posVis.showTp2Line) addPosLine(positionSignal.tp2, '#10b981', 'TP2', LineStyle.Dashed, 1);
+      if (posVis.showTp3Line) addPosLine(positionSignal.tp3, '#4ade80', 'TP3', LineStyle.Solid, 1);
     }
 
     recomputeOverlay();
-  }, [analysis, showSmc, showPositionBox, positionSignal, symbol, recomputeOverlay]);
+  }, [
+    analysis,
+    indVis.resistances,
+    indVis.supports,
+    indVis.bsl,
+    indVis.ssl,
+    showPositionBox,
+    isPositionDirectionVisible,
+    posVis.showEntryLine,
+    posVis.showSlLine,
+    posVis.showTp1Line,
+    posVis.showTp2Line,
+    posVis.showTp3Line,
+    positionSignal,
+    symbol,
+    recomputeOverlay,
+  ]);
+
+  // Synchronize native PositionBoxPrimitive (shaded green/red rectangles) with active PositionOverlayState
+  useEffect(() => {
+    const primitive = positionPrimitiveRef.current;
+    const chart = chartRef.current;
+    if (!primitive || !chart) return;
+
+    primitive.setPosition(positionOverlay, symbol, {
+      showEntryLine: posVis.showEntryLine,
+      showSlLine: posVis.showSlLine,
+      showTp1Line: posVis.showTp1Line,
+      showTp2Line: posVis.showTp2Line,
+      showTp3Line: posVis.showTp3Line,
+    });
+
+    if (positionOverlay && positionOverlay.visible && candles.length > 0) {
+      // Reserve horizontal space on the right so ~20 projected future candles remain immediately visible
+      chart.timeScale().applyOptions({ rightOffset: positionOverlay.projectionBars + 4 });
+
+      // Auto-frame once when a NEW signal ID mounts so BOTH shaded green/red zones & ~20 future bars are clearly visible
+      if (lastCenteredSignalIdRef.current !== positionOverlay.signalId) {
+        lastCenteredSignalIdRef.current = positionOverlay.signalId;
+        chart.priceScale('right').applyOptions({ autoScale: true });
+        const len = candles.length;
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(0, len - 95),
+          to: len + positionOverlay.projectionBars + 4,
+        });
+      }
+    } else {
+      lastCenteredSignalIdRef.current = null;
+      chart.timeScale().applyOptions({ rightOffset: 4 });
+    }
+  }, [
+    positionOverlay,
+    posVis.showEntryLine,
+    posVis.showSlLine,
+    posVis.showTp1Line,
+    posVis.showTp2Line,
+    posVis.showTp3Line,
+    symbol,
+    candles.length,
+  ]);
 
   useEffect(() => {
     recomputeOverlay();
@@ -749,7 +963,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     ? 'h-[calc(100vh-140px)]'
     : compact
       ? 'h-[300px] sm:h-[340px]'
-      : showRsi
+      : indVis.rsi
         ? 'h-[360px] sm:h-[430px] lg:h-[480px]'
         : 'h-[420px] sm:h-[520px] lg:h-[560px]';
 
@@ -830,59 +1044,58 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                   </button>
                 )}
               </div>
-
-              <div className="relative">
-                <button
-                  onClick={() => setShowOverlayMenu((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-[#cbd5e1] hover:bg-[#141923] transition whitespace-nowrap"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  Indicators
-                </button>
-                {showOverlayMenu && (
-                  <div className="absolute right-0 top-9 z-30 w-52 rounded-lg border border-[#2a3448] bg-[#0e1118] p-2 shadow-2xl space-y-1">
-                    {(
-                      [
-                        ['showVolume', 'Volume Histogram', '#64748b'],
-                        ['showEma20', 'EMA 20', '#38bdf8'],
-                        ['showEma50', 'EMA 50', '#f59e0b'],
-                        ['showEma200', 'EMA 200', '#a78bfa'],
-                        ['showRsi', 'RSI (14) Pane', '#38bdf8'],
-                        ['showSmc', 'SMC Zones & S/R', '#10b981'],
-                      ] as const
-                    ).map(([key, label, swatch]) => {
-                      const active = {
-                        showVolume,
-                        showEma20,
-                        showEma50,
-                        showEma200,
-                        showRsi,
-                        showSmc,
-                      }[key];
-                      return (
-                        <button
-                          key={key}
-                          onClick={() => onTogglePref(key)}
-                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs transition ${
-                            active ? 'bg-[#1a2232] text-white' : 'text-[#8b95a7] hover:bg-[#141923]'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2">
-                            <span
-                              className="w-2.5 h-0.5 rounded-full"
-                              style={{ backgroundColor: swatch }}
-                            />
-                            {label}
-                          </span>
-                          <span className="font-mono text-[10px]">{active ? 'ON' : 'OFF'}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
             </>
           )}
+
+          {/* New Eye/EyeOff Indicator Visibility Control Button (available on desktop & mobile, full & compact charts) */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowOverlayMenu((v) => !v)}
+              title={
+                allIndHidden
+                  ? 'Indicators hidden — click to manage visibility'
+                  : `${visibleIndCount}/16 indicators visible — click to manage`
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition whitespace-nowrap ${
+                allIndHidden
+                  ? 'text-amber-300 bg-amber-500/10 border border-amber-500/35 hover:bg-amber-500/20'
+                  : 'text-[#cbd5e1] hover:bg-[#141923] border border-transparent'
+              }`}
+            >
+              {allIndHidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5 text-emerald-400" />}
+              <span className="hidden sm:inline">Indicators</span>
+              <span className="font-mono text-[10px] text-[#8b95a7] tabular-nums">{visibleIndCount}</span>
+            </button>
+            <IndicatorVisibilityPanel
+              open={showOverlayMenu}
+              onClose={() => setShowOverlayMenu(false)}
+              indicatorVisibility={indVis}
+              positionVisibility={posVis}
+              visibleCount={visibleIndCount}
+              totalCount={16}
+              onToggleIndicator={(k) => {
+                if (onToggleIndicator) {
+                  onToggleIndicator(k);
+                } else {
+                  const legacyMap: Partial<Record<IndicatorVisibilityKey, 'showVolume' | 'showEma20' | 'showEma50' | 'showEma200' | 'showRsi' | 'showSmc'>> = {
+                    volume: 'showVolume',
+                    ema20: 'showEma20',
+                    ema50: 'showEma50',
+                    ema200: 'showEma200',
+                    rsi: 'showRsi',
+                    fvg: 'showSmc',
+                  };
+                  const leg = legacyMap[k];
+                  if (leg) onTogglePref(leg);
+                }
+              }}
+              onShowAll={() => onShowAllIndicators?.()}
+              onHideAll={() => onHideAllIndicators?.()}
+              onResetDefault={() => onResetIndicatorsToDefault?.()}
+              onTogglePositionControl={(k) => onTogglePositionControl?.(k)}
+            />
+          </div>
 
           {hasEligiblePosition && onTogglePositionBox && (
             <div className="flex items-center gap-0.5 pr-1.5 mr-0.5 border-r border-[#1e2533]">
@@ -965,6 +1178,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 strokeDasharray="3 3"
               />
             ))}
+            {overlay.ifvgs.map((z, i) => (
+              <rect
+                key={`ifvg-${i}`}
+                x={z.x1}
+                y={z.y1}
+                width={z.w}
+                height={Math.max(2, z.y2 - z.y1)}
+                fill="rgba(245, 158, 11, 0.10)"
+                stroke="rgba(245, 158, 11, 0.50)"
+                strokeWidth={0.9}
+                strokeDasharray="4 2"
+              />
+            ))}
             {overlay.obs.map((ob, i) => (
               <rect
                 key={`ob-${i}`}
@@ -976,6 +1202,29 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 stroke={ob.dir === 'bullish' ? 'rgba(16, 185, 129, 0.55)' : 'rgba(239, 68, 68, 0.55)'}
                 strokeWidth={1}
               />
+            ))}
+            {overlay.structureLines.map((st, i) => (
+              <g key={`st-${st.type}-${i}`}>
+                <line
+                  x1={st.x1}
+                  y1={st.y}
+                  x2={st.x2}
+                  y2={st.y}
+                  stroke={st.color}
+                  strokeWidth={st.type === 'CHoCH' ? 1.5 : 1.1}
+                  strokeDasharray={st.type === 'CHoCH' ? undefined : '3 3'}
+                />
+                <text
+                  x={Math.max(6, Math.min((st.x1 + st.x2) / 2 - 12, chartDims.width - 96))}
+                  y={Math.max(12, st.y - 3)}
+                  fill={st.color}
+                  fontSize={9}
+                  fontWeight={700}
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  {st.type}
+                </text>
+              </g>
             ))}
             {overlay.trendLines.map((ln, i) => (
               <g key={ln.id || `tl-${i}`}>
@@ -1012,9 +1261,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 strokeDasharray="4 4"
               />
             )}
-            {overlay.positionBox && (
-              <PositionBoxSvg box={overlay.positionBox} chartHeight={chartDims.height} />
-            )}
           </svg>
         )}
 
@@ -1047,13 +1293,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 {formatPrice(activeBar.close, symbol)}
               </span>
             </span>
-            {showEma20 && analysis?.ema20 !== null && analysis?.ema20 !== undefined && (
+            {indVis.ema20 && analysis?.ema20 !== null && analysis?.ema20 !== undefined && (
               <span className="text-sky-400">EMA20 {formatPrice(analysis.ema20, symbol)}</span>
             )}
-            {showEma50 && analysis?.ema50 !== null && analysis?.ema50 !== undefined && (
+            {indVis.ema50 && analysis?.ema50 !== null && analysis?.ema50 !== undefined && (
               <span className="text-amber-400">EMA50 {formatPrice(analysis.ema50, symbol)}</span>
             )}
-            {showEma200 && analysis?.ema200 !== null && analysis?.ema200 !== undefined && (
+            {indVis.ema200 && analysis?.ema200 !== null && analysis?.ema200 !== undefined && (
               <span className="text-violet-400">EMA200 {formatPrice(analysis.ema200, symbol)}</span>
             )}
           </div>
@@ -1084,8 +1330,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         )}
       </div>
 
-      {/* Synchronized RSI(14) Oscillator Pane */}
-      {showRsi && !compact && (
+      {/* Synchronized RSI(14) Oscillator Pane (hidden visually when RSI toggle is off; still calculated!) */}
+      {indVis.rsi && !compact && (
         <div className="border-t border-[#1e2533] relative">
           <div className="pointer-events-none absolute top-1.5 left-3 z-10 text-[10px] font-mono text-[#8b95a7] tabular-nums">
             RSI (14){' '}
@@ -1109,25 +1355,34 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         </div>
       )}
 
-      {/* Legend strip when SMC overlays active */}
-      {showSmc && !compact && analysis && (
+      {/* Legend strip when any SMC/structure overlay is visible */}
+      {(indVis.fvg || indVis.ifvg || indVis.bullishOb || indVis.bearishOb || indVis.bsl || indVis.ssl || indVis.bos || indVis.choch) && !compact && analysis && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 border-t border-[#1e2533] bg-[#0e1118] text-[11px] text-[#8b95a7] font-mono">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 bg-emerald-500/20 border border-emerald-500/50 rounded-[2px]" />
-            Bull FVG/OB ({analysis.smc.activeBullishFvgs.length}/
-            {analysis.smc.orderBlocks.filter((o) => o.direction === 'bullish').length})
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 bg-red-500/20 border border-red-500/50 rounded-[2px]" />
-            Bear FVG/OB ({analysis.smc.activeBearishFvgs.length}/
-            {analysis.smc.orderBlocks.filter((o) => o.direction === 'bearish').length})
-          </span>
-          <span>
-            BSL {analysis.smc.buySideLiquidity[0] ? formatPrice(analysis.smc.buySideLiquidity[0].price, symbol) : '—'}
-          </span>
-          <span>
-            SSL {analysis.smc.sellSideLiquidity[0] ? formatPrice(analysis.smc.sellSideLiquidity[0].price, symbol) : '—'}
-          </span>
+          {(indVis.fvg || indVis.bullishOb) && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 bg-emerald-500/20 border border-emerald-500/50 rounded-[2px]" />
+              Bull FVG/OB ({analysis.smc.activeBullishFvgs.length}/
+              {analysis.smc.orderBlocks.filter((o) => o.direction === 'bullish').length})
+            </span>
+          )}
+          {(indVis.fvg || indVis.bearishOb) && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 bg-red-500/20 border border-red-500/50 rounded-[2px]" />
+              Bear FVG/OB ({analysis.smc.activeBearishFvgs.length}/
+              {analysis.smc.orderBlocks.filter((o) => o.direction === 'bearish').length})
+            </span>
+          )}
+          {indVis.ifvg && <span>IFVG ({analysis.smc.ifvgs.length})</span>}
+          {indVis.bsl && (
+            <span>
+              BSL {analysis.smc.buySideLiquidity[0] ? formatPrice(analysis.smc.buySideLiquidity[0].price, symbol) : '—'}
+            </span>
+          )}
+          {indVis.ssl && (
+            <span>
+              SSL {analysis.smc.sellSideLiquidity[0] ? formatPrice(analysis.smc.sellSideLiquidity[0].price, symbol) : '—'}
+            </span>
+          )}
           <span>
             EQ {formatPrice(analysis.smc.equilibrium, symbol)} ({analysis.smc.zone})
           </span>

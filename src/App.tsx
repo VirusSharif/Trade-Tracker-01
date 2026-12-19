@@ -22,6 +22,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { TradingChart } from './components/TradingChart';
 import { FirebaseProvider, useFirebase } from './contexts/FirebaseContext';
 import { useMarketData } from './hooks/useMarketData';
+import { useIndicatorVisibility } from './hooks/useIndicatorVisibility';
 import { useUserFirestoreData } from './hooks/useUserFirestoreData';
 import { formatInstrumentPrice, formatSignedPct } from './lib/formatters';
 import { MARKET_MAP, SUPPORTED_TIMEZONES, TRACKED_MARKETS } from './lib/markets';
@@ -88,6 +89,16 @@ const TerminalShell: React.FC = () => {
   const [timeZone, setTimeZone] = useState<string>(readStoredTimeZone);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [localDrawings, setLocalDrawings] = useState<ChartDrawingRecord[]>([]);
+
+  const {
+    indicatorVisibility,
+    positionVisibility,
+    toggleIndicator,
+    showAllIndicators,
+    hideAllIndicators,
+    resetIndicatorsToDefault,
+    togglePositionControl,
+  } = useIndicatorVisibility();
 
   const {
     providers,
@@ -435,6 +446,13 @@ const TerminalShell: React.FC = () => {
               showPositionBox={showPositionBox}
               onTogglePositionBox={togglePositionBox}
               onRemovePositionBox={removePositionBox}
+              indicatorVisibility={indicatorVisibility}
+              positionVisibility={positionVisibility}
+              onToggleIndicator={toggleIndicator}
+              onShowAllIndicators={showAllIndicators}
+              onHideAllIndicators={hideAllIndicators}
+              onResetIndicatorsToDefault={resetIndicatorsToDefault}
+              onTogglePositionControl={togglePositionControl}
               statusPanel={statusPanelNode}
             />
           )}
@@ -468,6 +486,13 @@ const TerminalShell: React.FC = () => {
                     showPositionBox={showPositionBox}
                     onTogglePositionBox={togglePositionBox}
                     onRemovePositionBox={removePositionBox}
+                    indicatorVisibility={indicatorVisibility}
+                    positionVisibility={positionVisibility}
+                    onToggleIndicator={toggleIndicator}
+                    onShowAllIndicators={showAllIndicators}
+                    onHideAllIndicators={hideAllIndicators}
+                    onResetIndicatorsToDefault={resetIndicatorsToDefault}
+                    onTogglePositionControl={togglePositionControl}
                   />
                 </div>
                 <div className="xl:col-span-3 min-w-0">

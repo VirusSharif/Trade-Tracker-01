@@ -29,6 +29,12 @@ import type {
 } from '../types/trading';
 import { Loader2, Sparkles } from 'lucide-react';
 import { TradingChart } from '../components/TradingChart';
+import type {
+  IndicatorVisibility,
+  IndicatorVisibilityKey,
+  PositionBoxVisibility,
+  PositionBoxVisibilityKey,
+} from '../types/visibility';
 
 interface DashboardViewProps {
   symbol: string;
@@ -68,6 +74,13 @@ interface DashboardViewProps {
   showPositionBox?: boolean;
   onTogglePositionBox?: () => void;
   onRemovePositionBox?: () => void;
+  indicatorVisibility?: IndicatorVisibility;
+  positionVisibility?: PositionBoxVisibility;
+  onToggleIndicator?: (key: IndicatorVisibilityKey) => void;
+  onShowAllIndicators?: () => void;
+  onHideAllIndicators?: () => void;
+  onResetIndicatorsToDefault?: () => void;
+  onTogglePositionControl?: (key: PositionBoxVisibilityKey) => void;
   statusPanel?: React.ReactNode;
 }
 
@@ -109,6 +122,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   showPositionBox = false,
   onTogglePositionBox,
   onRemovePositionBox,
+  indicatorVisibility,
+  positionVisibility,
+  onToggleIndicator,
+  onShowAllIndicators,
+  onHideAllIndicators,
+  onResetIndicatorsToDefault,
+  onTogglePositionControl,
   statusPanel,
 }) => {
   const [search, setSearch] = useState('');
@@ -292,6 +312,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             showPositionBox={showPositionBox}
             onTogglePositionBox={onTogglePositionBox}
             onRemovePositionBox={onRemovePositionBox}
+            indicatorVisibility={indicatorVisibility}
+            positionVisibility={positionVisibility}
+            onToggleIndicator={onToggleIndicator}
+            onShowAllIndicators={onShowAllIndicators}
+            onHideAllIndicators={onHideAllIndicators}
+            onResetIndicatorsToDefault={onResetIndicatorsToDefault}
+            onTogglePositionControl={onTogglePositionControl}
             compact
           />
 

@@ -127,6 +127,7 @@ export function runDeterministicAnalysis(
     bsl,
     ssl,
     liquiditySweeps,
+    signalCandleTime: last ? last.time : 0,
   });
 
   return {
