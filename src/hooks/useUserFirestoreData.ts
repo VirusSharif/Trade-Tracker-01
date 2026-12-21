@@ -13,7 +13,12 @@ import {
   where,
 } from 'firebase/firestore';
 import { useFirebase } from '../contexts/FirebaseContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  db,
+  handleFirestoreError,
+  isTransientFirestoreUnavailable,
+  OperationType,
+} from '../lib/firebase';
 import type {
   ChartDrawingRecord,
   JournalEntryRecord,
@@ -60,7 +65,13 @@ export function useUserFirestoreData() {
         const list = snap.docs.map((d) => d.id);
         setFavorites(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, path)
+      (err) => {
+        if (isTransientFirestoreUnavailable(err)) {
+          console.warn('Firestore temporarily unavailable while syncing watchlist; retrying in background.');
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
     );
     return unsub;
   }, [authReady, uid]);
@@ -108,6 +119,10 @@ export function useUserFirestoreData() {
       },
       (err) => {
         setJournalLoading(false);
+        if (isTransientFirestoreUnavailable(err)) {
+          console.warn('Firestore temporarily unavailable while syncing journal; retrying in background.');
+          return;
+        }
         handleFirestoreError(err, OperationType.LIST, path);
       }
     );
@@ -150,7 +165,13 @@ export function useUserFirestoreData() {
           .sort((a, b) => b.createdAtMs - a.createdAtMs);
         setSavedSignals(items);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, path)
+      (err) => {
+        if (isTransientFirestoreUnavailable(err)) {
+          console.warn('Firestore temporarily unavailable while syncing saved signals; retrying in background.');
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
     );
     return unsub;
   }, [authReady, uid]);
@@ -184,7 +205,13 @@ export function useUserFirestoreData() {
         });
         setDrawings(items);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, path)
+      (err) => {
+        if (isTransientFirestoreUnavailable(err)) {
+          console.warn('Firestore temporarily unavailable while syncing chart drawings; retrying in background.');
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
     );
     return unsub;
   }, [authReady, uid]);

@@ -102,16 +102,19 @@ export async function fetchBinanceTickers(
 export async function fetchBinanceKlines(
   meta: MarketSymbolMeta,
   timeframe: Timeframe,
-  limit = 260
+  limit = 260,
+  forceRefresh = false
 ): Promise<ProviderFetchResult<Candle[]>> {
   if (!meta.binanceSymbol) {
     throw new Error(`Binance does not support ${meta.displaySymbol}.`);
   }
   const safeLimit = Math.max(50, Math.min(500, Math.floor(limit)));
   const cacheKey = `binance:klines:${meta.binanceSymbol}:${timeframe}:${safeLimit}`;
-  const cached = rateLimiter.getCached<Candle[]>(cacheKey, 'binance');
-  if (cached?.fresh) {
-    return { value: cached.value, fetchedAt: cached.storedAt, fromCache: true };
+  if (!forceRefresh) {
+    const cached = rateLimiter.getCached<Candle[]>(cacheKey, 'binance');
+    if (cached?.fresh) {
+      return { value: cached.value, fetchedAt: cached.storedAt, fromCache: true };
+    }
   }
 
   const ttl = timeframe === '1m' ? 5_000 : timeframe === '5m' ? 10_000 : timeframe === '15m' ? 15_000 : 25_000;
@@ -136,6 +139,75 @@ export async function fetchBinanceKlines(
   });
 
   rateLimiter.setCached(cacheKey, candles, ttl, fetchedAt);
+  return { value: candles, fetchedAt, fromCache: false };
+}
+
+/**
+ * Fetches deep historical OHLCV candles (up to 1000 bars) from Binance Vision
+ * public klines using at most 2 paginated requests and a 10-minute TTL cache.
+ */
+export async function fetchBinanceDeepKlines(
+  meta: MarketSymbolMeta,
+  timeframe: Timeframe,
+  targetLimit = 1000
+): Promise<ProviderFetchResult<Candle[]>> {
+  if (!meta.binanceSymbol) {
+    throw new Error(`Binance does not support ${meta.displaySymbol}.`);
+  }
+  const safeTarget = Math.max(100, Math.min(1000, Math.floor(targetLimit)));
+  const cacheKey = `binance:deepklines:${meta.binanceSymbol}:${timeframe}:${safeTarget}`;
+  const cached = rateLimiter.getCached<Candle[]>(cacheKey, 'binance');
+  if (cached?.fresh) {
+    return { value: cached.value, fetchedAt: cached.storedAt, fromCache: true };
+  }
+
+  const fetchedAt = Date.now();
+  const parseRows = (raw: unknown): Candle[] => {
+    if (!Array.isArray(raw)) throw new Error('Unexpected Binance klines payload');
+    const out: Candle[] = [];
+    for (const row of raw) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      out.push({
+        time: Math.floor(Number(row[0]) / 1000),
+        open: Number(row[1]),
+        high: Number(row[2]),
+        low: Number(row[3]),
+        close: Number(row[4]),
+        volume: Number(row[5]),
+      });
+    }
+    return out;
+  };
+
+  const candles = await rateLimiter.execute('binance', cacheKey, async () => {
+    const firstLimit = Math.min(500, safeTarget);
+    const url1 = `${BINANCE_REST_BASE}/api/v3/klines?symbol=${encodeURIComponent(meta.binanceSymbol!)}&interval=${encodeURIComponent(timeframe)}&limit=${firstLimit}`;
+    const page1 = parseRows(await fetchBinanceJson(url1, 10000));
+    if (safeTarget <= 500 || page1.length < 500) {
+      return page1;
+    }
+
+    const secondLimit = Math.min(500, safeTarget - page1.length);
+    const earliestMs = page1[0].time * 1000 - 1;
+    const url2 = `${BINANCE_REST_BASE}/api/v3/klines?symbol=${encodeURIComponent(meta.binanceSymbol!)}&interval=${encodeURIComponent(timeframe)}&limit=${secondLimit}&endTime=${earliestMs}`;
+    let page2: Candle[] = [];
+    try {
+      page2 = parseRows(await fetchBinanceJson(url2, 10000));
+    } catch {
+      // Return honest partial history if second page hits network/rate limit
+      return page1;
+    }
+
+    const byTime = new Map<number, Candle>();
+    for (const c of [...page2, ...page1]) {
+      if (Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0) {
+        byTime.set(c.time, c);
+      }
+    }
+    return [...byTime.values()].sort((a, b) => a.time - b.time);
+  });
+
+  rateLimiter.setCached(cacheKey, candles, 10 * 60_000, fetchedAt);
   return { value: candles, fetchedAt, fromCache: false };
 }
 

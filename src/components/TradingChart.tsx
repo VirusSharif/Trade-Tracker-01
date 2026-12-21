@@ -171,6 +171,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const recomputeOverlayRef = useRef<() => void>(() => {});
   const lastCenteredSignalIdRef = useRef<string | null>(null);
   const syncingRef = useRef(false);
+  const lastSeriesSyncRef = useRef<{
+    key: string;
+    len: number;
+    firstTime: number;
+    lastTime: number;
+    ema20Len: number;
+    ema50Len: number;
+    ema200Len: number;
+    rsiLen: number;
+  } | null>(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [tool, setTool] = useState<DrawingTool>('cursor');
@@ -627,7 +637,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
   }, [indVis.rsi, compact]);
 
-  // Populate series data ONLY when market data / analysis changes (never re-runs on visibility toggle!)
+  // Populate series data: use incremental .update() on live ticks / new bar appends so zoom & scroll stay untouched!
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
@@ -640,49 +650,119 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       priceFormat: { type: 'price', precision, minMove: Number((10 ** -precision).toFixed(precision)) },
     });
 
+    const seriesKey = `${symbol}:${timeframe}`;
     if (candles.length === 0) {
       candleSeries.setData([]);
       volumeSeries.setData([]);
       ema20Series.setData([]);
       ema50Series.setData([]);
       ema200Series.setData([]);
+      if (rsiSeriesRef.current) rsiSeriesRef.current.setData([]);
+      lastSeriesSyncRef.current = null;
       return;
     }
 
-    candleSeries.setData(
-      candles.map((c) => ({
-        time: c.time as Time,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }))
-    );
+    const first = candles[0];
+    const last = candles[candles.length - 1];
+    const prevSync = lastSeriesSyncRef.current;
+    const canIncremental =
+      prevSync !== null &&
+      prevSync.key === seriesKey &&
+      prevSync.len > 0 &&
+      prevSync.firstTime === first.time &&
+      candles.length >= prevSync.len &&
+      candles.length <= prevSync.len + 2 &&
+      last.time >= prevSync.lastTime;
 
-    volumeSeries.setData(
-      candles.map((c) => ({
-        time: c.time as Time,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
-      }))
-    );
+    if (canIncremental) {
+      // Update only the latest 1-2 bars so Lightweight Charts preserves zoom, scroll, and crosshair cleanly
+      const startIdx = Math.max(0, prevSync.len - 1);
+      for (let i = startIdx; i < candles.length; i++) {
+        const c = candles[i];
+        candleSeries.update({
+          time: c.time as Time,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        });
+        volumeSeries.update({
+          time: c.time as Time,
+          value: c.volume,
+          color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+        });
+      }
 
-    ema20Series.setData(
-      analysis ? analysis.emaSeries.ema20.map((p) => ({ time: p.time as Time, value: p.value })) : []
-    );
-    ema50Series.setData(
-      analysis ? analysis.emaSeries.ema50.map((p) => ({ time: p.time as Time, value: p.value })) : []
-    );
-    ema200Series.setData(
-      analysis ? analysis.emaSeries.ema200.map((p) => ({ time: p.time as Time, value: p.value })) : []
-    );
+      if (analysis) {
+        const updateTail = (
+          series: ISeriesApi<'Line'>,
+          pts: { time: number; value: number }[],
+          prevLen: number
+        ) => {
+          if (pts.length === 0) return;
+          if (prevLen > 0 && pts.length >= prevLen && pts.length <= prevLen + 2) {
+            for (let i = Math.max(0, prevLen - 1); i < pts.length; i++) {
+              const p = pts[i];
+              series.update({ time: p.time as Time, value: p.value });
+            }
+          } else {
+            series.setData(pts.map((p) => ({ time: p.time as Time, value: p.value })));
+          }
+        };
+        updateTail(ema20Series, analysis.emaSeries.ema20, prevSync.ema20Len);
+        updateTail(ema50Series, analysis.emaSeries.ema50, prevSync.ema50Len);
+        updateTail(ema200Series, analysis.emaSeries.ema200, prevSync.ema200Len);
+        if (rsiSeriesRef.current) {
+          updateTail(rsiSeriesRef.current, analysis.rsiSeries, prevSync.rsiLen);
+        }
+      }
+    } else {
+      candleSeries.setData(
+        candles.map((c) => ({
+          time: c.time as Time,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        }))
+      );
 
-    if (rsiSeriesRef.current && analysis) {
-      rsiSeriesRef.current.setData(analysis.rsiSeries.map((p) => ({ time: p.time as Time, value: p.value })));
+      volumeSeries.setData(
+        candles.map((c) => ({
+          time: c.time as Time,
+          value: c.volume,
+          color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+        }))
+      );
+
+      ema20Series.setData(
+        analysis ? analysis.emaSeries.ema20.map((p) => ({ time: p.time as Time, value: p.value })) : []
+      );
+      ema50Series.setData(
+        analysis ? analysis.emaSeries.ema50.map((p) => ({ time: p.time as Time, value: p.value })) : []
+      );
+      ema200Series.setData(
+        analysis ? analysis.emaSeries.ema200.map((p) => ({ time: p.time as Time, value: p.value })) : []
+      );
+
+      if (rsiSeriesRef.current && analysis) {
+        rsiSeriesRef.current.setData(analysis.rsiSeries.map((p) => ({ time: p.time as Time, value: p.value })));
+      }
     }
 
+    lastSeriesSyncRef.current = {
+      key: seriesKey,
+      len: candles.length,
+      firstTime: first.time,
+      lastTime: last.time,
+      ema20Len: analysis?.emaSeries.ema20.length ?? 0,
+      ema50Len: analysis?.emaSeries.ema50.length ?? 0,
+      ema200Len: analysis?.emaSeries.ema200.length ?? 0,
+      rsiLen: analysis?.rsiSeries.length ?? 0,
+    };
+
     recomputeOverlayRef.current();
-  }, [candles, analysis, precision]);
+  }, [candles, analysis, precision, symbol, timeframe]);
 
   // Zero-cost rendering visibility toggles (never recalculates indicators or fetches market data!)
   useEffect(() => {

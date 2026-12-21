@@ -5,6 +5,7 @@ import {
   auth,
   db,
   handleFirestoreError,
+  isTransientFirestoreUnavailable,
   OperationType,
   signInWithGoogle,
   signOutUser,
@@ -114,7 +115,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             console.warn('Signed-in account email is not verified; Firestore profile write deferred.', profilePath);
           }
         } catch (err) {
-          console.error('Failed loading user profile:', err);
+          if (isTransientFirestoreUnavailable(err)) {
+            console.warn('Firestore temporarily unavailable; using local cached preferences until reconnected.');
+          } else {
+            console.error('Failed loading user profile:', err);
+          }
         }
       }
     });

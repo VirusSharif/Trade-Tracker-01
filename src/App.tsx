@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookOpen,
   CandlestickChart,
+  FlaskConical,
   LayoutDashboard,
   ListChecks,
   LogIn,
@@ -23,6 +24,7 @@ import { TradingChart } from './components/TradingChart';
 import { FirebaseProvider, useFirebase } from './contexts/FirebaseContext';
 import { useMarketData } from './hooks/useMarketData';
 import { useIndicatorVisibility } from './hooks/useIndicatorVisibility';
+import { useStrategyLab } from './hooks/useStrategyLab';
 import { useUserFirestoreData } from './hooks/useUserFirestoreData';
 import { formatInstrumentPrice, formatSignedPct } from './lib/formatters';
 import { MARKET_MAP, SUPPORTED_TIMEZONES, TRACKED_MARKETS } from './lib/markets';
@@ -37,6 +39,7 @@ import { DashboardView } from './views/DashboardView';
 import { JournalView } from './views/JournalView';
 import { SettingsView } from './views/SettingsView';
 import { SignalsView } from './views/SignalsView';
+import { StrategyLabView } from './views/StrategyLabView';
 import { WatchlistView } from './views/WatchlistView';
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: React.FC<{ className?: string }> }[] = [
@@ -44,6 +47,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: React.FC<{ className?: s
   { id: 'charts', label: 'Charts', icon: CandlestickChart },
   { id: 'analysis', label: 'AI Analysis', icon: Activity },
   { id: 'signals', label: 'Signals', icon: ListChecks },
+  { id: 'strategy-lab', label: 'AI Strategy Lab', icon: FlaskConical },
   { id: 'watchlist', label: 'Watchlist', icon: Star },
   { id: 'journal', label: 'Trade Journal', icon: BookOpen },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -100,6 +104,10 @@ const TerminalShell: React.FC = () => {
     togglePositionControl,
   } = useIndicatorVisibility();
 
+  const strategyLab = useStrategyLab();
+
+  const activeTfStrategy = strategyLab.activeByTimeframe[timeframe] ?? null;
+
   const {
     providers,
     instruments,
@@ -124,6 +132,8 @@ const TerminalShell: React.FC = () => {
     onDemandCommentary,
     signalIsHistorical,
     signalHistory,
+    signalBuckets,
+    lastDiagnostics,
     activePositionSignal,
     showPositionBox,
     togglePositionBox,
@@ -131,12 +141,21 @@ const TerminalShell: React.FC = () => {
     revealPositionBox,
     signalLoading,
     signalError,
+    confirmationMethod,
+    setConfirmationMethod,
     runAiAnalysis,
     connectionState,
     wsConnected,
+    dataDelayMs,
+    streamMode,
     refresh,
     fetchProviders,
-  } = useMarketData(symbol, timeframe, providerPref);
+  } = useMarketData(symbol, timeframe, providerPref, activeTfStrategy);
+
+  const strategyHealthReport = useMemo(() => {
+    if (activeNav !== 'strategy-lab' || !strategyLab.activeStrategy) return null;
+    return strategyLab.evaluateHealth(candles, symbol, timeframe, signalHistory);
+  }, [activeNav, candles, signalHistory, strategyLab, symbol, timeframe]);
 
   const handleRunAnalysis = async () => {
     try {
@@ -226,6 +245,8 @@ const TerminalShell: React.FC = () => {
       dataStatus={dataStatus}
       connectionState={connectionState}
       lastUpdated={candlesUpdatedAt || tickersUpdatedAt}
+      delayMs={dataDelayMs}
+      streamMode={streamMode}
       timeZone={timeZone}
       validation={validation}
       providers={providers}
@@ -396,6 +417,7 @@ const TerminalShell: React.FC = () => {
             <ConnectionStatus
               state={connectionState}
               lastUpdated={candlesUpdatedAt || tickersUpdatedAt}
+              delayMs={dataDelayMs}
               timeZone={timeZone}
               onRefresh={() => void refresh()}
             />
@@ -533,6 +555,8 @@ const TerminalShell: React.FC = () => {
               signal={onDemandSignal}
               signalIsHistorical={signalIsHistorical}
               signalHistory={signalHistory}
+              signalBuckets={signalBuckets}
+              diagnostics={lastDiagnostics}
               showPositionBox={showPositionBox}
               onTogglePositionBox={togglePositionBox}
               onViewOnChart={() => {
@@ -543,6 +567,8 @@ const TerminalShell: React.FC = () => {
               signalError={signalError}
               canRunAnalysis={candles.length >= 30}
               onRunAnalysis={handleRunAnalysis}
+              confirmationMethod={confirmationMethod}
+              onConfirmationMethodChange={setConfirmationMethod}
               savedSignals={savedSignals}
               isSignedIn={Boolean(user)}
               onSaveSignal={async () => {
@@ -551,6 +577,28 @@ const TerminalShell: React.FC = () => {
               }}
               onDeleteSavedSignal={deleteSavedSignal}
               onSignInPrompt={signIn}
+              activeStrategyName={activeTfStrategy?.strategy.name}
+              activeStrategyVersion={activeTfStrategy?.version}
+              onOpenStrategyLab={() => setActiveNav('strategy-lab')}
+            />
+          )}
+
+          {activeNav === 'strategy-lab' && (
+            <StrategyLabView
+              activeSymbol={symbol}
+              activeTimeframe={timeframe}
+              timeZone={timeZone}
+              candles={candles}
+              signalHistory={signalHistory}
+              state={strategyLab.state}
+              isRunning={strategyLab.isRunning}
+              progress={strategyLab.progress}
+              error={strategyLab.error}
+              statusMessage={strategyLab.statusMessage}
+              healthReport={strategyHealthReport}
+              onRunDeepBacktest={strategyLab.runDeepBacktest}
+              onDiscoverNew={strategyLab.discoverNewStrategies}
+              onResetResearch={strategyLab.resetResearch}
             />
           )}
 

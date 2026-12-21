@@ -1,4 +1,4 @@
-import type { AnalysisResult, Candle, IndicatorPoint } from '../../types/trading';
+import type { AnalysisResult, Candle, IndicatorPoint } from '../../types/trading.ts';
 
 export function calculateEMA(candles: Candle[], period: number): IndicatorPoint[] {
   if (candles.length < period || period <= 0) return [];

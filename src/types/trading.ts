@@ -5,6 +5,7 @@ export type NavSection =
   | 'charts'
   | 'analysis'
   | 'signals'
+  | 'strategy-lab'
   | 'watchlist'
   | 'journal'
   | 'settings';
@@ -24,7 +25,7 @@ export type MarketCategory =
 export type ProviderId = 'binance' | 'twelvedata' | 'alphavantage';
 export type ProviderPreference = 'auto' | ProviderId;
 
-export type DataStatus = 'LIVE' | 'DELAYED' | 'STALE' | 'HISTORICAL' | 'DISCONNECTED';
+export type DataStatus = 'LIVE' | 'DELAYED' | 'STALE' | 'HISTORICAL' | 'DISCONNECTED' | 'ERROR';
 
 export interface MarketSymbolMeta {
   symbol: string; // Alphanumeric canonical ID (Firestore-safe, e.g. EURUSD, BTCUSDT, AAPL)
@@ -113,7 +114,47 @@ export type ConnectionState =
   | 'stale'
   | 'historical'
   | 'offline'
-  | 'disconnected';
+  | 'disconnected'
+  | 'error';
+
+export type StreamMode = 'ws' | 'rest' | 'none';
+
+export type TwelveDataWsState =
+  | 'connected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'fallback-rest'
+  | 'missing-key'
+  | 'error'
+  | 'closed';
+
+export interface StreamStatusPayload {
+  symbol: string;
+  twelveDataSymbol: string;
+  streamMode: StreamMode;
+  wsState: TwelveDataWsState;
+  dataStatus: DataStatus;
+  lastTickAt: number | null;
+  lastHeartbeatAt: number | null;
+  lastPrice: number | null;
+  delayMs: number | null;
+  retryCount: number;
+  message?: string;
+}
+
+export interface StreamTickPayload {
+  symbol: string;
+  twelveDataSymbol: string;
+  price: number;
+  timestamp: number; // Unix UTC seconds reported by provider
+  exchangeTimeMs: number;
+  receivedAtMs: number;
+  delayMs: number;
+  dayVolume?: number;
+  bid?: number;
+  ask?: number;
+  updatedTimeframes: Partial<Record<Timeframe, { candle: Candle; isNewCandle: boolean; hasGap: boolean }>>;
+}
 
 export interface MarketDataEnvelope<T> {
   data: T;
@@ -123,11 +164,13 @@ export interface MarketDataEnvelope<T> {
   timeframe?: Timeframe;
   provider: ProviderId | 'none';
   source: string;
-  status: 'live' | 'delayed' | 'stale' | 'unavailable';
+  status: 'live' | 'delayed' | 'stale' | 'unavailable' | 'error';
   dataStatus: DataStatus;
   isLive: boolean;
   lastUpdated: number; // Actual upstream timestamp of the data (UTC ms), 0 if unavailable
   serverTime?: number; // Current server UTC ms for clock-skew-safe freshness validation
+  delayMs?: number | null; // Measured age/latency in ms (now - exchangeTime) when known
+  streamMode?: StreamMode;
   fromCache?: boolean;
   validation?: DataValidationReport;
   warning?: string;
@@ -305,9 +348,50 @@ export interface SignalValidationReport {
   timeframeVerified: boolean;
 }
 
+export type EntryConfirmationMethod = 'candle-close' | 'zone-rejection' | 'touch';
+
+export type EntryZoneSource =
+  | 'fvg'
+  | 'ifvg'
+  | 'order-block'
+  | 'breakout-retest'
+  | 'liquidity-sweep'
+  | 'support-resistance'
+  | 'ema-pullback'
+  | 'structure';
+
+export interface SmartEntryZone {
+  source: EntryZoneSource;
+  label: string;
+  low: number;
+  high: number;
+  optimalPrice: number;
+  anchorCandleTime: number;
+  reason: string;
+}
+
+export interface AntiChaseReport {
+  triggered: boolean;
+  distanceFromEntry: number;
+  distanceInAtr: number;
+  maxAllowedAtr: number;
+  recentDisplacement: number;
+  displacementInAtr: number;
+  lastCandleBodyInAtr: number;
+  isExtendedCandle: boolean;
+  rrAcceptable: boolean;
+  minimumRrRequired: number;
+  waitingZoneLabel?: string;
+  waitingZoneLow?: number;
+  waitingZoneHigh?: number;
+  reason?: string;
+}
+
 export type SignalLifecycleStatus =
-  | 'ACTIVE'
+  | 'ANALYZING'
+  | 'WAITING_FOR_ENTRY'
   | 'ENTRY_TRIGGERED'
+  | 'ACTIVE'
   | 'TP1_HIT'
   | 'TP2_HIT'
   | 'TP3_HIT'
@@ -324,8 +408,12 @@ export interface SignalLifecycleEvent {
 
 export interface SignalLifecycleState {
   status: SignalLifecycleStatus;
+  isPending: boolean;
   entryTriggered: boolean;
   entryTriggeredAt?: number;
+  entryTriggeredCandleTime?: number;
+  actualEntryPrice?: number;
+  confirmationMethod?: EntryConfirmationMethod;
   tp1Hit: boolean;
   tp1HitAt?: number;
   tp2Hit: boolean;
@@ -334,6 +422,10 @@ export interface SignalLifecycleState {
   tp3HitAt?: number;
   slHit: boolean;
   slHitAt?: number;
+  invalidatedBeforeEntry?: boolean;
+  invalidationReason?: string;
+  isAmbiguousOutcome?: boolean;
+  ambiguousCandleTime?: number;
   lastCheckedPrice: number;
   lastCheckedAt: number;
   statusNote?: string;
@@ -347,6 +439,7 @@ export interface PositionOverlayState {
   timeframe: Timeframe;
   direction: 'LONG' | 'SHORT';
   entryPrice: number;
+  actualEntryPrice?: number;
   stopLoss: number;
   tp1: number;
   tp2: number;
@@ -354,7 +447,13 @@ export interface PositionOverlayState {
   rr1: number;
   rr2: number;
   rr3: number;
-  signalCandleTime: number; // Unix seconds (UTC) of the signal generation candle
+  signalCandleTime: number; // Setup zone anchor candle (when pending) or trigger candle (when active)
+  entryCandleTime?: number; // Exact Unix seconds of entry-trigger candle once entered
+  plannedZoneLow?: number;
+  plannedZoneHigh?: number;
+  plannedZoneLabel?: string;
+  isPending?: boolean;
+  isAmbiguousOutcome?: boolean;
   projectionBars: number; // Number of future candles the box extends (~20)
   visible: boolean;
   lifecycleStatus?: SignalLifecycleStatus;
@@ -364,12 +463,58 @@ export interface PositionOverlayState {
   slHit?: boolean;
 }
 
+export type SignalBucket =
+  | 'FRESH'
+  | 'PENDING_ENTRY'
+  | 'ACTIVE'
+  | 'COMPLETED'
+  | 'HISTORICAL';
+
+export interface SignalDiagnostics {
+  symbol: string;
+  timeframe: Timeframe;
+  latestCandleTime: number; // Unix seconds of latest candle (including forming if present)
+  confirmedCandleTime: number; // Unix seconds of latest completed candle
+  formingCandleExcluded: boolean;
+  dataFreshness: DataStatus;
+  lastUpdatedMs: number;
+  candlesReceived: number;
+  confirmedCandlesCount: number;
+  indicatorStatus: 'OK' | 'PARTIAL' | 'INSUFFICIENT';
+  indicatorDetails: {
+    emaFast: number | null;
+    emaSlow: number | null;
+    emaMacro: number | null;
+    rsi: number | null;
+    atr: number | null;
+  };
+  bullishScore: number;
+  bearishScore: number;
+  minRequiredScore: number;
+  maxPossibleScore: number;
+  netLead: number;
+  minNetLead: number;
+  scoringMode: 'weighted' | 'validated-strategy';
+  marketRegime: string;
+  structureTrend: 'bullish' | 'bearish' | 'ranging';
+  entryValidationStatus: 'VALID' | 'REJECTED' | 'WAITING_PULLBACK' | 'NO_SETUP';
+  riskRewardRatio: number;
+  rejectionReason: string | null;
+  finalDecision: 'BUY' | 'SELL' | 'WAIT' | 'WAITING_FOR_PULLBACK';
+  mtfSummary: string;
+  generatedAt: number;
+}
+
 export interface SignalSetup {
   id?: string;
   action: 'BUY' | 'SELL' | 'WAIT';
   direction?: 'LONG' | 'SHORT' | 'NONE';
+  signalState?: 'WAIT' | 'WAITING_FOR_PULLBACK' | 'PENDING_ENTRY' | 'ACTIVE';
+  signalBucket?: SignalBucket;
+  marketPriceRef?: number;
   timeframe: Timeframe;
   entryPrice: number;
+  actualEntryPrice?: number;
   stopLoss: number;
   tp1: number;
   tp2: number;
@@ -381,14 +526,45 @@ export interface SignalSetup {
   bullishConfluences: number;
   bearishConfluences: number;
   totalChecks: number;
+  minConfirmationScore?: number;
   generatedAt: number;
-  signalCandleTime?: number; // Exact Unix seconds of the candle at signal generation
+  signalCandleTime?: number; // Setup anchor candle Unix seconds (planned zone or completed candle)
+  confirmedCandleTime?: number; // Latest completed candle Unix seconds used for confirmation
+  entryTriggeredCandleTime?: number;
+  formingCandleExcluded?: boolean;
+  entryZone?: SmartEntryZone;
+  antiChase?: AntiChaseReport;
+  confirmationMethod?: EntryConfirmationMethod;
+  slAnchorLabel?: string;
+  tpBasis?: { tp1: string; tp2: string; tp3: string };
+  strategyId?: string;
+  strategyName?: string;
+  strategyVersion?: string;
+  marketRegime?: string;
+  timeframeProfileLabel?: string;
+  confidenceScore?: number; // 0-100
+  confidenceLabel?: 'HIGH' | 'MEDIUM' | 'LOW';
+  supportingReasons?: string[];
+  invalidationReasons?: string[];
+  strategyBacktest?: {
+    winRate: number;
+    tp3HitRate: number;
+    profitFactor: number;
+    maxDrawdownPct: number;
+    expectancyR: number;
+    totalTradesTested: number;
+    oosExpectancyR: number;
+    oosTrades: number;
+    verified: boolean;
+  };
+  expiresAt?: number;
   rationale: string;
   waitReason?: string;
   checklist: ConfirmationCheck[];
   validation?: SignalValidationReport;
   lifecycle?: SignalLifecycleState;
   mtf?: MultiTimeframeStructure;
+  mtfContexts?: MultiTimeframeStructure[];
   liquiditySweeps?: LiquiditySweep[];
   isHistorical?: boolean;
   symbol?: string;
@@ -397,13 +573,17 @@ export interface SignalSetup {
   dataStatus?: DataStatus;
   aiSummary?: string;
   showOnChart?: boolean;
+  diagnostics?: SignalDiagnostics;
 }
 
 export interface AnalysisResult {
   symbol: string;
   timeframe: Timeframe;
   candleCount: number;
+  confirmedCandleCount?: number;
+  formingCandleExcluded?: boolean;
   lastCandleTime: number;
+  confirmedLastCandleTime?: number;
   currentPrice: number;
   source: string;
   atr14: number | null;
@@ -425,6 +605,7 @@ export interface AnalysisResult {
     swings: SwingPoint[];
   };
   mtf?: MultiTimeframeStructure;
+  mtfContexts?: MultiTimeframeStructure[];
   smc: {
     rangeHigh: number;
     rangeLow: number;
@@ -445,6 +626,7 @@ export interface AnalysisResult {
   };
   trendLines: TrendLineAnchor[];
   signal: SignalSetup;
+  diagnostics?: SignalDiagnostics;
 }
 
 export interface AiCommentary {

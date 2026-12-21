@@ -72,21 +72,23 @@ export function isEligiblePositionSignal(
 }
 
 /**
- * Resolves the exact candle timestamp (Unix seconds) anchored to the signal.
- * Never fabricates a timestamp; falls back cleanly to the latest candle <= generatedAt.
+ * Resolves the exact candle timestamp (Unix seconds) for the Position Box left edge.
+ * - ACTIVE / entered trades anchor to the candle where Entry was triggered.
+ * - PENDING signals ALWAYS anchor to the latest available (current running) candle
+ *   on the active chart — NEVER to historical FVG, Order Block, BOS, or CHoCH origins.
  */
 export function resolveSignalCandleTime(signal: SignalSetup, candles: Candle[]): number {
-  if (candles.length === 0) return signal.signalCandleTime || Math.floor(signal.generatedAt / 1000);
+  const latestCandleTime = candles.length > 0 ? candles[candles.length - 1].time : 0;
+  const triggerTime = signal.lifecycle?.entryTriggered
+    ? (signal.lifecycle.entryTriggeredCandleTime ?? signal.entryTriggeredCandleTime)
+    : undefined;
 
-  if (
-    typeof signal.signalCandleTime === 'number' &&
-    Number.isFinite(signal.signalCandleTime) &&
-    signal.signalCandleTime > 0
-  ) {
-    // Snap to an existing candle timestamp at or just before signalCandleTime so timeToCoordinate/timeToIndex hit cleanly
-    let matched = candles[candles.length - 1].time;
+  if (typeof triggerTime === 'number' && Number.isFinite(triggerTime) && triggerTime > 0) {
+    if (candles.length === 0) return triggerTime;
+    // Snap to exact series candle timestamp at or just before triggerTime so timeToCoordinate hits accurately
+    let matched = latestCandleTime;
     for (let i = candles.length - 1; i >= 0; i--) {
-      if (candles[i].time <= signal.signalCandleTime) {
+      if (candles[i].time <= triggerTime) {
         matched = candles[i].time;
         break;
       }
@@ -94,13 +96,12 @@ export function resolveSignalCandleTime(signal: SignalSetup, candles: Candle[]):
     return matched;
   }
 
-  const sigSec = Math.floor(signal.generatedAt / 1000);
-  for (let i = candles.length - 1; i >= 0; i--) {
-    if (candles[i].time <= sigSec) {
-      return candles[i].time;
-    }
+  // PENDING (or unentered) signal: anchor left edge strictly to the current running candle
+  if (latestCandleTime > 0) {
+    return latestCandleTime;
   }
-  return candles[candles.length - 1].time;
+
+  return signal.signalCandleTime || Math.floor(signal.generatedAt / 1000);
 }
 
 /**
@@ -122,6 +123,15 @@ export function buildPositionOverlayState(
   const rr3 = signal.rr3 ?? Number((Math.abs(signal.tp3 - signal.entryPrice) / risk).toFixed(2));
   const signalCandleTime = resolveSignalCandleTime(signal, candles);
 
+  const lcStatus = signal.lifecycle?.status;
+  const isPending =
+    signal.lifecycle?.isPending ??
+    (lcStatus === 'WAITING_FOR_ENTRY' || lcStatus === 'ANALYZING' || signal.signalState === 'PENDING_ENTRY');
+  const entryCandleTime =
+    signal.lifecycle?.entryTriggeredCandleTime ?? signal.entryTriggeredCandleTime;
+  const actualEntryPrice =
+    signal.lifecycle?.actualEntryPrice ?? signal.actualEntryPrice;
+
   return {
     signalId: signal.id || `${activeSymbol}-${signal.timeframe}-${signal.generatedAt}`,
     symbol: activeSymbol,
@@ -129,6 +139,7 @@ export function buildPositionOverlayState(
     timeframe: signal.timeframe,
     direction: signal.action === 'BUY' ? 'LONG' : 'SHORT',
     entryPrice: signal.entryPrice,
+    actualEntryPrice,
     stopLoss: signal.stopLoss,
     tp1: signal.tp1,
     tp2: signal.tp2,
@@ -137,9 +148,15 @@ export function buildPositionOverlayState(
     rr2,
     rr3,
     signalCandleTime,
+    entryCandleTime,
+    plannedZoneLow: signal.entryZone?.low,
+    plannedZoneHigh: signal.entryZone?.high,
+    plannedZoneLabel: signal.entryZone?.label,
+    isPending: Boolean(isPending && !signal.lifecycle?.entryTriggered),
+    isAmbiguousOutcome: Boolean(signal.lifecycle?.isAmbiguousOutcome),
     projectionBars,
     visible,
-    lifecycleStatus: signal.lifecycle?.status,
+    lifecycleStatus: lcStatus,
     tp1Hit: Boolean(signal.lifecycle?.tp1Hit),
     tp2Hit: Boolean(signal.lifecycle?.tp2Hit),
     tp3Hit: Boolean(signal.lifecycle?.tp3Hit),
@@ -260,13 +277,20 @@ function drawPillText(
 
 class PositionBoxZonesRenderer implements IPrimitivePaneRenderer {
   private readonly _coords: ResolvedPositionBoxCoords;
+  private readonly _series: ISeriesApi<SeriesType, Time> | null;
 
-  constructor(coords: ResolvedPositionBoxCoords) {
+  constructor(coords: ResolvedPositionBoxCoords, series: ISeriesApi<SeriesType, Time> | null) {
     this._coords = coords;
+    this._series = series;
   }
 
   draw(target: CanvasTarget): void {
     const c = this._coords;
+    const { state } = c;
+    const isPending = Boolean(state.isPending);
+    const isInvalidOrExpired =
+      state.lifecycleStatus === 'INVALIDATED' || state.lifecycleStatus === 'EXPIRED';
+
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
       if (c.x2 < -8 || c.x1 > mediaSize.width + 8) return;
 
@@ -279,21 +303,49 @@ class PositionBoxZonesRenderer implements IPrimitivePaneRenderer {
       const riskTop = Math.min(c.yEntry, c.ySl);
       const riskHeight = Math.max(2, Math.abs(c.ySl - c.yEntry));
 
+      const fillAlpha = isInvalidOrExpired ? 0.08 : isPending ? 0.12 : 0.22;
+      const borderAlpha = isInvalidOrExpired ? 0.35 : isPending ? 0.55 : 0.72;
+
       ctx.save();
+      if (isPending || isInvalidOrExpired) {
+        ctx.setLineDash([5, 4]);
+      }
 
       // 1. Translucent Green PROFIT ZONE (Entry -> TP3)
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+      ctx.fillStyle = `rgba(16, 185, 129, ${fillAlpha})`;
       ctx.fillRect(x, profitTop, w, profitHeight);
-      ctx.strokeStyle = 'rgba(34, 197, 94, 0.72)';
+      ctx.strokeStyle = `rgba(34, 197, 94, ${borderAlpha})`;
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, profitTop + 0.5, Math.max(1, w - 1), Math.max(1, profitHeight - 1));
 
       // 2. Translucent Red RISK ZONE (Entry -> SL)
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+      ctx.fillStyle = `rgba(239, 68, 68, ${fillAlpha})`;
       ctx.fillRect(x, riskTop, w, riskHeight);
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+      ctx.strokeStyle = `rgba(239, 68, 68, ${borderAlpha})`;
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, riskTop + 0.5, Math.max(1, w - 1), Math.max(1, riskHeight - 1));
+
+      // 3. Planned Entry Zone band (when available)
+      if (
+        this._series &&
+        typeof state.plannedZoneLow === 'number' &&
+        typeof state.plannedZoneHigh === 'number' &&
+        state.plannedZoneLow > 0 &&
+        state.plannedZoneHigh >= state.plannedZoneLow
+      ) {
+        const yZoneTop = this._series.priceToCoordinate(state.plannedZoneHigh);
+        const yZoneBot = this._series.priceToCoordinate(state.plannedZoneLow);
+        if (yZoneTop !== null && yZoneBot !== null) {
+          const zTop = Math.min(yZoneTop, yZoneBot);
+          const zH = Math.max(3, Math.abs(yZoneBot - yZoneTop));
+          ctx.setLineDash([3, 3]);
+          ctx.fillStyle = isPending ? 'rgba(251, 191, 36, 0.16)' : 'rgba(56, 189, 248, 0.14)';
+          ctx.fillRect(x, zTop, w, zH);
+          ctx.strokeStyle = isPending ? 'rgba(251, 191, 36, 0.7)' : 'rgba(56, 189, 248, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x + 0.5, zTop + 0.5, Math.max(1, w - 1), Math.max(1, zH - 1));
+        }
+      }
 
       ctx.restore();
     });
@@ -334,40 +386,77 @@ class PositionBoxLinesAndLabelsRenderer implements IPrimitivePaneRenderer {
         ctx.restore();
       };
 
+      const isPending = Boolean(state.isPending);
+      const isInvalid = state.lifecycleStatus === 'INVALIDATED';
+      const isExpired = state.lifecycleStatus === 'EXPIRED';
+
       // Thin horizontal level lines strictly inside the Position Box span (individually toggleable)
-      if (lines.showTp3Line) drawHoriz(c.yTp3, '#4ade80', 1.8);
+      if (lines.showTp3Line) drawHoriz(c.yTp3, '#4ade80', isPending ? 1.3 : 1.8, isPending ? [4, 4] : []);
       if (lines.showTp2Line) drawHoriz(c.yTp2, '#10b981', 1.3, [5, 3]);
       if (lines.showTp1Line) drawHoriz(c.yTp1, '#22c55e', 1.3, [3, 3]);
-      if (lines.showSlLine) drawHoriz(c.ySl, '#ef4444', 1.7);
-      if (lines.showEntryLine) drawHoriz(c.yEntry, '#38bdf8', 2.0);
+      if (lines.showSlLine) drawHoriz(c.ySl, '#ef4444', isPending ? 1.3 : 1.7, isPending ? [4, 4] : []);
+      if (lines.showEntryLine) {
+        drawHoriz(
+          c.yEntry,
+          isPending ? '#fbbf24' : '#38bdf8',
+          isPending ? 1.6 : 2.0,
+          isPending ? [5, 3] : []
+        );
+      }
 
-      // Anchor dot at signal generation candle on Entry line
+      // Anchor dot: hollow amber ring when PENDING, solid sky dot when ACTIVE
       if (lines.showEntryLine) {
         ctx.save();
         ctx.beginPath();
         ctx.arc(x1, c.yEntry, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#38bdf8';
-        ctx.fill();
-        ctx.strokeStyle = '#0a0d14';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+        if (isPending) {
+          ctx.fillStyle = '#0a0d14';
+          ctx.fill();
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#38bdf8';
+          ctx.fill();
+          ctx.strokeStyle = '#0a0d14';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
         ctx.restore();
       }
 
       // Skip crowded labels if the box is zoomed extremely narrow
       if (w < 84) return;
 
-      const clampX = (rawX: number) => Math.max(6, Math.min(rawX, mediaSize.width - 140));
+      const clampX = (rawX: number) => Math.max(6, Math.min(rawX, mediaSize.width - 170));
       const clampY = (rawY: number) => Math.max(11, Math.min(rawY, mediaSize.height - 11));
       const labelX = clampX(x1 + 8);
-      const badgeColor = isLong ? '#10b981' : '#ef4444';
+      const badgeColor = isInvalid
+        ? '#94a3b8'
+        : isExpired
+          ? '#fbbf24'
+          : isPending
+            ? '#fbbf24'
+            : isLong
+              ? '#10b981'
+              : '#ef4444';
 
-      // Title Badge: LONG POSITION / SHORT POSITION (+ lifecycle status)
-      const statusSuffix =
-        state.lifecycleStatus && state.lifecycleStatus !== 'ACTIVE'
-          ? ` · ${formatLifecycleLabel(state.lifecycleStatus)}`
-          : '';
-      const titleText = `${isLong ? 'LONG POSITION' : 'SHORT POSITION'}${statusSuffix}`;
+      // Title Badge clearly distinguishing PENDING vs ACTIVE vs INVALIDATED vs AMBIGUOUS
+      let titleText: string;
+      if (isInvalid) {
+        titleText = `${isLong ? 'LONG' : 'SHORT'} · INVALIDATED (PRE-ENTRY)`;
+      } else if (isExpired) {
+        titleText = `${isLong ? 'LONG' : 'SHORT'} · EXPIRED`;
+      } else if (isPending) {
+        titleText = `PENDING ${isLong ? 'LONG' : 'SHORT'} · WAITING FOR ENTRY`;
+      } else {
+        const statusSuffix =
+          state.lifecycleStatus && state.lifecycleStatus !== 'ACTIVE'
+            ? ` · ${formatLifecycleLabel(state.lifecycleStatus)}`
+            : ' · ACTIVE';
+        const ambigSuffix = state.isAmbiguousOutcome ? ' (AMBIGUOUS)' : '';
+        titleText = `${isLong ? 'LONG POSITION' : 'SHORT POSITION'}${statusSuffix}${ambigSuffix}`;
+      }
       drawPillText(
         ctx,
         titleText,
@@ -383,6 +472,12 @@ class PositionBoxLinesAndLabelsRenderer implements IPrimitivePaneRenderer {
       const drawnYs: number[] = [clampY(c.yEntry + (isLong ? -12 : 12))];
       const canDrawAt = (y: number) => drawnYs.every((prev) => Math.abs(prev - y) >= 16);
 
+      const entryPrefix = isPending ? 'PLANNED ENTRY' : 'ENTRY';
+      const entryDisplayPrice =
+        !isPending && state.actualEntryPrice && state.actualEntryPrice > 0
+          ? state.actualEntryPrice
+          : state.entryPrice;
+
       const candidates: Array<{ show: boolean; y: number; text: string; color: string; border?: string }> = [
         {
           show: lines.showTp3Line,
@@ -394,16 +489,16 @@ class PositionBoxLinesAndLabelsRenderer implements IPrimitivePaneRenderer {
         {
           show: lines.showSlLine,
           y: clampY(c.ySl + (isLong ? -11 : 11)),
-          text: `SL ${formatInstrumentPrice(state.stopLoss, state.symbol)}${state.slHit ? ' ✕' : ''}`,
+          text: `SL ${formatInstrumentPrice(state.stopLoss, state.symbol)}${state.slHit ? ' ✕' : isInvalid ? ' (PRE-ENTRY)' : ''}`,
           color: '#f87171',
           border: 'rgba(239, 68, 68, 0.45)',
         },
         {
           show: lines.showEntryLine,
           y: clampY(c.yEntry + (isLong ? 12 : -12)),
-          text: `ENTRY ${formatInstrumentPrice(state.entryPrice, state.symbol)}`,
-          color: '#7dd3fc',
-          border: 'rgba(56, 189, 248, 0.45)',
+          text: `${entryPrefix} ${formatInstrumentPrice(entryDisplayPrice, state.symbol)}`,
+          color: isPending ? '#fde68a' : '#7dd3fc',
+          border: isPending ? 'rgba(251, 191, 36, 0.5)' : 'rgba(56, 189, 248, 0.45)',
         },
         {
           show: lines.showTp2Line,
@@ -430,9 +525,11 @@ class PositionBoxLinesAndLabelsRenderer implements IPrimitivePaneRenderer {
 
 class PositionBoxZonesPaneView implements IPrimitivePaneView {
   private _coords: ResolvedPositionBoxCoords | null = null;
+  private _series: ISeriesApi<SeriesType, Time> | null = null;
 
-  update(coords: ResolvedPositionBoxCoords | null) {
+  update(coords: ResolvedPositionBoxCoords | null, series: ISeriesApi<SeriesType, Time> | null = null) {
     this._coords = coords;
+    this._series = series;
   }
 
   zOrder(): 'bottom' {
@@ -440,7 +537,7 @@ class PositionBoxZonesPaneView implements IPrimitivePaneView {
   }
 
   renderer(): IPrimitivePaneRenderer | null {
-    return this._coords ? new PositionBoxZonesRenderer(this._coords) : null;
+    return this._coords ? new PositionBoxZonesRenderer(this._coords, this._series) : null;
   }
 }
 
@@ -517,7 +614,7 @@ export class PositionBoxPrimitive implements ISeriesPrimitive<Time> {
       return;
     }
     const coords = resolvePositionBoxCoords(this._chart, this._series, this._state, this._activeSymbol);
-    this._zonesView.update(coords);
+    this._zonesView.update(coords, this._series);
     this._labelsView.update(coords, this._lineVisibility);
   }
 

@@ -11,6 +11,7 @@ import type {
   DataValidationReport,
   MarketSymbolMeta,
   ProviderStatusInfo,
+  StreamMode,
   Ticker24h,
 } from '../types/trading';
 
@@ -21,11 +22,23 @@ interface Props {
   dataStatus: DataStatus;
   connectionState: ConnectionState;
   lastUpdated: number | null;
+  delayMs?: number | null;
+  streamMode?: StreamMode;
   timeZone: string;
   validation: DataValidationReport | null;
   providers: ProviderStatusInfo[];
   wsConnected: boolean;
   warning?: string | null;
+}
+
+function formatDelayLabel(delayMs: number | null | undefined): string {
+  if (delayMs === null || delayMs === undefined || !Number.isFinite(delayMs) || delayMs < 0) return '—';
+  const sec = delayMs / 1000;
+  if (sec < 1) return `${Math.round(delayMs)}ms`;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${Math.floor(sec % 60)}s`;
+  return `${Math.floor(min / 60)}h ${min % 60}m`;
 }
 
 export const MarketDataStatusPanel: React.FC<Props> = ({
@@ -35,6 +48,8 @@ export const MarketDataStatusPanel: React.FC<Props> = ({
   dataStatus,
   connectionState,
   lastUpdated,
+  delayMs = null,
+  streamMode = 'none',
   timeZone,
   validation,
   providers,
@@ -49,6 +64,7 @@ export const MarketDataStatusPanel: React.FC<Props> = ({
     STALE: 'text-orange-400',
     HISTORICAL: 'text-sky-300',
     DISCONNECTED: 'text-red-400',
+    ERROR: 'text-red-400',
   };
 
   const totalRequests = providers.reduce((acc, p) => acc + p.usage.totalRequests, 0);
@@ -102,9 +118,18 @@ export const MarketDataStatusPanel: React.FC<Props> = ({
           </div>
 
           <div className="font-mono tabular-nums">
+            <span className="text-[#8b95a7] font-sans mr-1.5">Delay</span>
+            <span className="text-[#cbd5e1]">{formatDelayLabel(delayMs)}</span>
+          </div>
+
+          <div className="font-mono tabular-nums">
             <span className="text-[#8b95a7] font-sans mr-1.5">Connection</span>
             <span className="text-[#cbd5e1]">
-              {wsConnected && dataStatus === 'LIVE' ? 'WS Connected' : connectionState.toUpperCase()}
+              {wsConnected && dataStatus === 'LIVE'
+                ? 'WS Connected'
+                : streamMode === 'rest' && dataStatus === 'DELAYED'
+                  ? 'REST Polling'
+                  : connectionState.toUpperCase()}
             </span>
           </div>
 

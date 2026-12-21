@@ -31,7 +31,10 @@ import {
   fetchTwelveDataQuote,
   isTwelveDataConfigured,
   testTwelveDataConnection,
+  TWELVE_DATA_WS_URL,
+  TwelveDataError,
 } from './providers/twelveDataProvider.ts';
+import { twelveDataStreamHub } from './providers/twelveDataStream.ts';
 import {
   fetchAlphaVantageKlines,
   fetchAlphaVantageQuote,
@@ -126,13 +129,14 @@ export function getProviderStatuses(): ProviderStatusInfo[] {
       id: 'twelvedata',
       name: 'Twelve Data API',
       endpoint: 'https://api.twelvedata.com',
+      wsEndpoint: TWELVE_DATA_WS_URL,
       requiresKey: true,
       envVarName: 'TWELVE_DATA_API_KEY',
       configured: tdConfigured,
       supportedAssetClasses: ['FOREX', 'STOCKS', 'CRYPTO'],
       supportedTimeframes: ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'],
-      capabilities: ['Forex Quotes & OHLCV', 'Stock Quotes & OHLCV', 'Crypto Quotes (USD)'],
-      rateLimitNote: 'Free Basic tier respected: 8 req/min, 800 req/day with intelligent caching.',
+      capabilities: ['Forex Quotes & OHLCV', 'Metals (XAU/USD, XAG/USD)', 'Stock Quotes & OHLCV', 'WebSocket (plan permitting)'],
+      rateLimitNote: 'Free Basic tier respected: 8 credits/min, 800/day with incremental caching & REST fallback.',
       status: statusFor(tdConfigured, tdUsage),
       usage: tdUsage,
       configurationHint: tdConfigured
@@ -242,7 +246,8 @@ export async function getTickersForAllMarkets(): Promise<MarketDataEnvelope<Tick
 
 export async function getInstrumentQuote(
   symbol: string,
-  pref: ProviderPreference = 'auto'
+  pref: ProviderPreference = 'auto',
+  forceRefresh = false
 ): Promise<MarketDataEnvelope<Ticker24h | null>> {
   const serverTime = Date.now();
   const meta = MARKET_MAP.get(symbol);
@@ -279,6 +284,7 @@ export async function getInstrumentQuote(
   }
 
   let lastError = 'No configured provider returned a quote.';
+  let sawApiError = false;
   const missingKeys: string[] = [];
   for (const p of chain) {
     if (!isProviderConfigured(p)) {
@@ -291,28 +297,43 @@ export async function getInstrumentQuote(
       let quote: Ticker24h | null = null;
       let fetchedAt = 0;
       let fromCache = false;
+      let delayMs: number | null = null;
+      let streamMode: 'ws' | 'rest' | 'none' = p === 'binance' ? 'ws' : 'rest';
+      let activeStreamLive = false;
       if (p === 'binance') {
         const res = await fetchBinanceTickers([meta]);
         quote = res.value[0] || null;
         fetchedAt = res.fetchedAt;
         fromCache = res.fromCache;
+        delayMs = quote?.exchangeTime ? Math.max(0, serverTime - quote.exchangeTime) : Math.max(0, serverTime - fetchedAt);
       } else if (p === 'twelvedata') {
-        const res = await fetchTwelveDataQuote(meta);
+        const res = await fetchTwelveDataQuote(meta, forceRefresh);
         quote = res.value;
         fetchedAt = res.fetchedAt;
         fromCache = res.fromCache;
+        delayMs = res.delayMs;
+        if (meta.twelveDataSymbol) {
+          const snap = twelveDataStreamHub.getSnapshot(meta.symbol, meta.twelveDataSymbol);
+          if (snap.streamMode === 'ws' && snap.dataStatus === 'LIVE') {
+            streamMode = 'ws';
+            activeStreamLive = true;
+            delayMs = snap.delayMs ?? delayMs;
+          }
+        }
       } else {
         const res = await fetchAlphaVantageQuote(meta);
         quote = res.value;
         fetchedAt = res.fetchedAt;
         fromCache = res.fromCache;
+        delayMs = Math.max(0, serverTime - fetchedAt);
       }
       if (quote) {
         const dataStatus = classifyFeedFreshness(
           quote.updatedAt || fetchedAt,
           serverTime,
           p === 'binance',
-          meta.assetClass
+          meta.assetClass,
+          { fromCache, activeStreamLive }
         );
         const normalizedQuote: Ticker24h = {
           ...quote,
@@ -338,10 +359,13 @@ export async function getInstrumentQuote(
           isLive: dataStatus === 'LIVE',
           lastUpdated: normalizedQuote.updatedAt || fetchedAt,
           serverTime,
+          delayMs,
+          streamMode,
           fromCache,
         };
       }
     } catch (err) {
+      sawApiError = true;
       lastError = err instanceof Error ? err.message : String(err);
     }
   }
@@ -351,13 +375,14 @@ export async function getInstrumentQuote(
     symbol: meta.symbol,
     displaySymbol: meta.displaySymbol,
     assetClass: meta.assetClass,
-    provider: 'none',
+    provider: sawApiError ? chain[0] || 'none' : 'none',
     source: 'None',
-    status: 'unavailable',
-    dataStatus: 'DISCONNECTED',
+    status: sawApiError ? 'error' : 'unavailable',
+    dataStatus: sawApiError ? 'ERROR' : 'DISCONNECTED',
     isLive: false,
     lastUpdated: 0,
     serverTime,
+    streamMode: 'none',
     warning: lastError,
   };
 }
@@ -366,7 +391,8 @@ export async function getMarketKlines(
   symbol: string,
   timeframe: Timeframe,
   limit = 260,
-  pref: ProviderPreference = 'auto'
+  pref: ProviderPreference = 'auto',
+  forceRefresh = false
 ): Promise<MarketDataEnvelope<Candle[]>> {
   const serverTime = Date.now();
   const meta = MARKET_MAP.get(symbol);
@@ -405,6 +431,8 @@ export async function getMarketKlines(
 
   let lastError = 'No configured provider available for this instrument.';
   let limitation: string | undefined;
+  let sawApiError = false;
+  let lastErrorProvider: ProviderId | 'none' = 'none';
   const missingKeys: string[] = [];
 
   for (const p of chain) {
@@ -421,23 +449,47 @@ export async function getMarketKlines(
       let fromCache = false;
       let sourceLabel = '';
       let supportsLive = false;
+      let activeStreamLive = false;
+      let streamMode: 'ws' | 'rest' | 'none' = 'rest';
+      let delayMs: number | null = null;
 
       if (p === 'binance') {
-        const res = await fetchBinanceKlines(meta, timeframe, limit);
+        const res = await fetchBinanceKlines(meta, timeframe, limit, forceRefresh);
         rawCandles = res.value;
         fetchedAt = res.fetchedAt;
         fromCache = res.fromCache;
         sourceLabel = 'Binance Vision API (data-api.binance.vision)';
         supportsLive = true;
+        streamMode = 'ws';
+        delayMs = Math.max(0, serverTime - fetchedAt);
       } else if (p === 'twelvedata') {
-        const res = await fetchTwelveDataKlines(meta, timeframe, limit);
+        const res = await fetchTwelveDataKlines(meta, timeframe, limit, forceRefresh);
         rawCandles = res.value;
         fetchedAt = res.fetchedAt;
         fromCache = res.fromCache;
-        sourceLabel =
-          meta.assetClass === 'STOCKS'
-            ? 'Twelve Data API (Free tier — delayed/EOD)'
-            : 'Twelve Data API (REST Time Series)';
+        delayMs = res.delayMs;
+        if (meta.twelveDataSymbol) {
+          const snap = twelveDataStreamHub.getSnapshot(meta.symbol, meta.twelveDataSymbol);
+          if (snap.streamMode === 'ws' && snap.dataStatus === 'LIVE') {
+            activeStreamLive = true;
+            streamMode = 'ws';
+            delayMs = snap.delayMs ?? delayMs;
+            sourceLabel = 'Twelve Data (WebSocket + UTC Time Series)';
+          } else if (snap.wsState === 'fallback-rest') {
+            streamMode = 'rest';
+            sourceLabel = 'Twelve Data REST (Polling Fallback)';
+          } else {
+            streamMode = 'rest';
+            sourceLabel =
+              meta.assetClass === 'STOCKS'
+                ? 'Twelve Data API (Free tier — delayed/EOD)'
+                : res.incremental
+                  ? 'Twelve Data API (Incremental UTC Sync)'
+                  : 'Twelve Data API (REST Time Series)';
+          }
+        } else {
+          sourceLabel = 'Twelve Data API (REST Time Series)';
+        }
         supportsLive = false;
       } else {
         if (timeframe !== '1d' && timeframe !== '1w') {
@@ -451,6 +503,8 @@ export async function getMarketKlines(
         fromCache = res.fromCache;
         sourceLabel = 'Alpha Vantage API (Daily Free Tier)';
         supportsLive = false;
+        streamMode = 'rest';
+        delayMs = Math.max(0, serverTime - fetchedAt);
       }
 
       const validated = validateAndNormalizeCandles({
@@ -462,6 +516,8 @@ export async function getMarketKlines(
         providerSupportsLive: supportsLive,
         fetchedAtMs: fetchedAt,
         nowMs: serverTime,
+        fromCache,
+        activeStreamLive,
       });
 
       if (validated.candles.length === 0) {
@@ -475,7 +531,9 @@ export async function getMarketKlines(
             ? 'stale'
             : validated.dataStatus === 'DISCONNECTED'
               ? 'unavailable'
-              : 'delayed';
+              : validated.dataStatus === 'ERROR'
+                ? 'error'
+                : 'delayed';
 
       return {
         data: validated.candles,
@@ -490,6 +548,8 @@ export async function getMarketKlines(
         isLive: validated.dataStatus === 'LIVE',
         lastUpdated: fetchedAt,
         serverTime,
+        delayMs,
+        streamMode,
         fromCache,
         validation: validated.report,
         warning:
@@ -498,7 +558,14 @@ export async function getMarketKlines(
             : undefined,
       };
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      sawApiError = true;
+      lastErrorProvider = p;
+      lastError =
+        err instanceof TwelveDataError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
     }
   }
 
@@ -508,13 +575,14 @@ export async function getMarketKlines(
     displaySymbol: meta.displaySymbol,
     assetClass: meta.assetClass,
     timeframe,
-    provider: 'none',
+    provider: sawApiError ? lastErrorProvider : 'none',
     source: 'None',
-    status: 'unavailable',
-    dataStatus: 'DISCONNECTED',
+    status: sawApiError ? 'error' : 'unavailable',
+    dataStatus: sawApiError ? 'ERROR' : 'DISCONNECTED',
     isLive: false,
     lastUpdated: 0,
     serverTime,
+    streamMode: 'none',
     warning: lastError,
     limitation,
   };
@@ -657,13 +725,13 @@ export async function testProvider(provider: ProviderId): Promise<ProviderTestRe
       };
     }
     if (provider === 'twelvedata') {
-      const res = await testTwelveDataConnection();
+      const res = await testTwelveDataConnection('XAU/USD');
       return {
         provider,
         ok: res.ok,
         latencyMs: Date.now() - started,
         message: res.message,
-        sampleSymbol: 'EUR/USD',
+        sampleSymbol: 'XAU/USD',
         samplePrice: res.samplePrice,
         testedAt: Date.now(),
       };

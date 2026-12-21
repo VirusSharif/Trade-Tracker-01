@@ -255,7 +255,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         : 'text-amber-300'
                   }`}
                 >
-                  {sig.action === 'WAIT' ? 'WAIT' : sig.action}
+                  {sig.action === 'WAIT'
+                    ? sig.signalState === 'WAITING_FOR_PULLBACK'
+                      ? 'PULLBACK'
+                      : 'WAIT'
+                    : sig.lifecycle?.entryTriggered
+                      ? `ACTIVE ${sig.action}`
+                      : `PENDING ${sig.action}`}
                 </span>
                 {signalIsHistorical && (
                   <span className="text-[10px] font-mono text-amber-300 border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 rounded">

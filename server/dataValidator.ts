@@ -16,6 +16,8 @@ export interface ValidateCandlesInput {
   providerSupportsLive: boolean;
   fetchedAtMs?: number; // Actual timestamp when the upstream API responded
   nowMs?: number;
+  fromCache?: boolean;
+  activeStreamLive?: boolean; // True ONLY when a verified WebSocket tick arrived recently
 }
 
 export interface ValidateCandlesOutput {
@@ -28,19 +30,23 @@ export function classifyFeedFreshness(
   fetchedAtMs: number,
   nowMs: number,
   supportsLive: boolean,
-  assetClass: AssetClass
+  assetClass: AssetClass,
+  options?: { fromCache?: boolean; activeStreamLive?: boolean }
 ): DataStatus {
   if (!fetchedAtMs || !Number.isFinite(fetchedAtMs) || fetchedAtMs <= 0) {
     return 'DISCONNECTED';
   }
   const ageSec = Math.max(0, Math.floor((nowMs - fetchedAtMs) / 1000));
-  if (assetClass === 'CRYPTO' && supportsLive) {
+  if (options?.activeStreamLive && !options?.fromCache && ageSec <= 20) {
+    return 'LIVE';
+  }
+  if (assetClass === 'CRYPTO' && supportsLive && !options?.fromCache) {
     if (ageSec <= 25) return 'LIVE';
     if (ageSec <= 60) return 'DELAYED';
     if (ageSec <= 180) return 'STALE';
     return 'DISCONNECTED';
   }
-  // REST / delayed providers (Twelve Data, Alpha Vantage)
+  // REST / delayed / cached providers (Twelve Data REST, Alpha Vantage)
   if (ageSec <= 120) return 'DELAYED';
   if (ageSec <= 900) return 'STALE';
   return 'HISTORICAL';
@@ -56,6 +62,8 @@ export function validateAndNormalizeCandles(input: ValidateCandlesInput): Valida
     providerSupportsLive,
     fetchedAtMs = 0,
     nowMs = Date.now(),
+    fromCache = false,
+    activeStreamLive = false,
   } = input;
 
   const expectedSec = TIMEFRAME_SECONDS[timeframe];
@@ -162,7 +170,9 @@ export function validateAndNormalizeCandles(input: ValidateCandlesInput): Valida
       dataStatus = 'STALE';
     } else if (isFetchStale) {
       dataStatus = fetchAgeSeconds > 1800 ? 'HISTORICAL' : 'STALE';
-    } else if (providerSupportsLive) {
+    } else if (activeStreamLive && !fromCache && fetchAgeSeconds <= 20 && !isCandleStale) {
+      dataStatus = timeframe === '1d' || timeframe === '1w' ? (lastCandleForming ? 'LIVE' : 'HISTORICAL') : 'LIVE';
+    } else if (providerSupportsLive && !fromCache) {
       if (timeframe === '1d' || timeframe === '1w') {
         dataStatus = lastCandleForming && fetchAgeSeconds <= 30 ? 'LIVE' : 'HISTORICAL';
       } else if (fetchAgeSeconds <= 25 && !isCandleStale) {
@@ -172,7 +182,9 @@ export function validateAndNormalizeCandles(input: ValidateCandlesInput): Valida
       } else {
         dataStatus = 'STALE';
       }
-    } else if (isCandleStale || timeframe === '1d' || timeframe === '1w') {
+    } else if (isCandleStale || (timeframe === '1d' || timeframe === '1w') && !lastCandleForming) {
+      dataStatus = 'HISTORICAL';
+    } else if (fromCache && fetchAgeSeconds > 120) {
       dataStatus = 'HISTORICAL';
     } else {
       dataStatus = 'DELAYED';

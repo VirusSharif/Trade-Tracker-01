@@ -1,4 +1,4 @@
-import type { AssetClass, MarketSymbolMeta, Timeframe } from '../types/trading';
+import type { AssetClass, MarketSymbolMeta, Timeframe } from '../types/trading.ts';
 
 export const TIMEFRAMES: {
   value: Timeframe;

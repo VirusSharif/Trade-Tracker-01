@@ -3,13 +3,15 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import {
   analyzeHigherTimeframeStructure,
   detectMarketStructure,
   detectSwings,
+  getContextualHigherTimeframes,
   getHigherTimeframe,
+  getTimeframeProfile,
   runDeterministicAnalysis,
+  splitCompletedCandles,
 } from './src/lib/analysisEngine.ts';
 import {
   getInstrumentQuote,
@@ -25,21 +27,40 @@ import {
   verifyMarketInstruments,
 } from './server/marketDataEngine.ts';
 import type {
+  EntryConfirmationMethod,
   MultiTimeframeStructure,
   ProviderId,
   ProviderPreference,
   Timeframe,
 } from './src/types/trading.ts';
+import { MARKET_MAP } from './src/lib/markets.ts';
+import { fetchBinanceDeepKlines } from './server/providers/binanceProvider.ts';
+import { twelveDataStreamHub } from './server/providers/twelveDataStream.ts';
+import {
+  ALL_CONDITION_IDS,
+  sanitizeAiStrategyHypothesis,
+} from './src/lib/strategyLab/strategyDiscoveryEngine.ts';
+
+function normalizeConfirmationMethod(raw: unknown): EntryConfirmationMethod {
+  if (raw === 'zone-rejection' || raw === 'touch' || raw === 'candle-close') return raw;
+  return 'candle-close';
+}
 
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+let aiClient: GoogleGenAI | null = null;
+function getAiClient(): GoogleGenAI {
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return aiClient;
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -125,16 +146,17 @@ app.get('/api/market/tickers', async (_req, res) => {
   }
 });
 
-// Single-instrument quote (supports Forex & Stocks on demand to protect free-tier quotas)
+// Single-instrument quote (supports Forex, Metals XAU/USD & Stocks on demand to protect free-tier quotas)
 app.get('/api/market/quote', async (req, res) => {
   const symbol = normalizeSymbol(req.query.symbol);
   const provider = normalizeProviderPref(req.query.provider);
+  const forceRefresh = req.query.fresh === '1' || req.query.fresh === 'true';
   if (!symbol) {
     res.status(400).json({ error: 'Invalid or unsupported trading symbol.' });
     return;
   }
   try {
-    const result = await getInstrumentQuote(symbol, provider);
+    const result = await getInstrumentQuote(symbol, provider, forceRefresh);
     if (!result.data) {
       res.status(result.limitation ? 400 : 503).json(result);
       return;
@@ -144,6 +166,48 @@ app.get('/api/market/quote', async (req, res) => {
     const message = err instanceof Error ? err.message : 'Failed to fetch quote.';
     res.status(500).json({ error: message });
   }
+});
+
+// Server-Sent Events (SSE) bridge for the singleton server-side Twelve Data WebSocket hub.
+// Keeps TWELVE_DATA_API_KEY strictly on the server while streaming verified ticks & status updates.
+app.get('/api/market/stream', (req, res) => {
+  const symbol = normalizeSymbol(req.query.symbol);
+  if (!symbol) {
+    res.status(400).json({ error: 'Invalid or unsupported trading symbol.' });
+    return;
+  }
+  const meta = MARKET_MAP.get(symbol);
+  if (!meta || !meta.twelveDataSymbol) {
+    res.status(400).json({ error: `Twelve Data stream is not configured for ${symbol}.` });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeEvent = (event: string, data: unknown) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const unsubscribe = twelveDataStreamHub.subscribe(meta.symbol, meta.twelveDataSymbol, {
+    onTick: (tick) => writeEvent('tick', tick),
+    onStatus: (status) => writeEvent('status', status),
+  });
+
+  const keepalive = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15_000);
+
+  req.on('close', () => {
+    clearInterval(keepalive);
+    unsubscribe();
+  });
 });
 
 // Historical OHLCV klines via centralized Market Data Engine
@@ -163,8 +227,9 @@ app.get('/api/market/klines', async (req, res) => {
     return;
   }
 
+  const forceRefresh = req.query.fresh === '1' || req.query.fresh === 'true';
   try {
-    const result = await getMarketKlines(symbol, timeframe, limit, provider);
+    const result = await getMarketKlines(symbol, timeframe, limit, provider, forceRefresh);
     if (result.status === 'unavailable' && result.data.length === 0) {
       res.status(503).json(result);
       return;
@@ -197,36 +262,47 @@ app.get('/api/market/orderbook', async (req, res) => {
   }
 });
 
-// Best-effort higher-timeframe structure fetch (never fails primary analysis if free-tier quotas limit extra calls)
-async function loadMtfStructure(
+// Best-effort contextual higher-timeframe loader (NEVER blocks primary LTF analysis!)
+async function loadMtfContexts(
   symbol: string,
   timeframe: Timeframe,
   provider: ProviderPreference,
   lowerCandles: { time: number; open: number; high: number; low: number; close: number; volume: number }[]
-): Promise<MultiTimeframeStructure> {
-  const htf = getHigherTimeframe(timeframe);
-  if (!htf) {
-    return analyzeHigherTimeframeStructure(null, [], 'ranging');
+): Promise<{ primary?: MultiTimeframeStructure; contexts: MultiTimeframeStructure[] }> {
+  const htfs = getContextualHigherTimeframes(timeframe);
+  if (htfs.length === 0) {
+    return { primary: analyzeHigherTimeframeStructure(null, [], 'ranging'), contexts: [] };
   }
+  const profile = getTimeframeProfile(timeframe);
   const sortedLower = [...lowerCandles].sort((a, b) => a.time - b.time);
-  const lowerSwings = detectSwings(sortedLower, 3);
+  const lowerSwings = detectSwings(sortedLower, profile.swingLookback);
   const lowerStructure = detectMarketStructure(sortedLower, lowerSwings);
-  try {
-    const htfKlines = await getMarketKlines(symbol, htf, 120, provider);
-    return analyzeHigherTimeframeStructure(htf, htfKlines.data, lowerStructure.trend);
-  } catch {
-    return {
-      higherTimeframe: htf,
-      trend: 'unavailable',
-      lastEvent: null,
-      ema20: null,
-      ema50: null,
-      currentPrice: null,
-      alignedWithLower: null,
-      available: false,
-      note: `Higher timeframe (${htf.toUpperCase()}) unavailable due to provider limit or network error.`,
-    };
-  }
+
+  const contexts = await Promise.all(
+    htfs.map(async (htf): Promise<MultiTimeframeStructure> => {
+      try {
+        const htfKlines = await getMarketKlines(symbol, htf, 120, provider);
+        const { confirmedCandles: htfConfirmed } = splitCompletedCandles(htfKlines.data, htf, {
+          lastCandleForming: htfKlines.validation?.lastCandleForming,
+        });
+        return analyzeHigherTimeframeStructure(htf, htfConfirmed, lowerStructure.trend);
+      } catch {
+        return {
+          higherTimeframe: htf,
+          trend: 'unavailable',
+          lastEvent: null,
+          ema20: null,
+          ema50: null,
+          currentPrice: null,
+          alignedWithLower: null,
+          available: false,
+          note: `Higher timeframe (${htf.toUpperCase()}) unavailable due to provider limit or network error.`,
+        };
+      }
+    })
+  );
+
+  return { primary: contexts[0], contexts };
 }
 
 // Server-verified deterministic technical + SMC analysis endpoint
@@ -234,13 +310,16 @@ app.get('/api/analysis/deterministic', async (req, res) => {
   const symbol = normalizeSymbol(req.query.symbol);
   const timeframe = normalizeTimeframe(req.query.timeframe ?? '1h');
   const provider = normalizeProviderPref(req.query.provider);
+  const confirmationMethod = normalizeConfirmationMethod(req.query.confirmationMethod);
+  const minScoreRaw = Number(req.query.minScore);
+  const minConfirmationScore = Number.isFinite(minScoreRaw) && minScoreRaw >= 3 && minScoreRaw <= 9 ? Math.round(minScoreRaw) : undefined;
   if (!symbol || !timeframe) {
     res.status(400).json({ error: 'Valid symbol and timeframe query parameters are required.' });
     return;
   }
 
   try {
-    const klines = await getMarketKlines(symbol, timeframe, 260, provider);
+    const klines = await getMarketKlines(symbol, timeframe, 260, provider, true);
     if (klines.data.length < 30) {
       res.status(503).json({
         error: klines.warning || klines.limitation || 'Insufficient verified OHLCV data to calculate analysis.',
@@ -249,8 +328,15 @@ app.get('/api/analysis/deterministic', async (req, res) => {
       });
       return;
     }
-    const mtf = await loadMtfStructure(symbol, timeframe, provider, klines.data);
-    const analysis = runDeterministicAnalysis(symbol, timeframe, klines.data, klines.source, mtf);
+    const { primary: mtf, contexts: mtfContexts } = await loadMtfContexts(symbol, timeframe, provider, klines.data);
+    const analysis = runDeterministicAnalysis(symbol, timeframe, klines.data, klines.source, mtf, {
+      lastCandleForming: klines.validation?.lastCandleForming,
+      confirmationMethod,
+      minConfirmationScore,
+      mtfContexts,
+      dataFreshness: klines.dataStatus,
+      lastUpdatedMs: klines.lastUpdated,
+    });
     res.json({
       analysis,
       marketStatus: klines.status,
@@ -275,6 +361,9 @@ app.post('/api/ai/analyze', async (req, res) => {
   const symbol = normalizeSymbol(body.symbol);
   const timeframe = normalizeTimeframe(body.timeframe ?? '1h');
   const provider = normalizeProviderPref(body.provider);
+  const confirmationMethod = normalizeConfirmationMethod(body.confirmationMethod);
+  const minScoreRaw = Number(body.minScore);
+  const minConfirmationScore = Number.isFinite(minScoreRaw) && minScoreRaw >= 3 && minScoreRaw <= 9 ? Math.round(minScoreRaw) : undefined;
 
   if (!symbol || !timeframe) {
     res.status(400).json({ error: 'Valid symbol and timeframe are required.' });
@@ -289,7 +378,7 @@ app.post('/api/ai/analyze', async (req, res) => {
   }
 
   try {
-    const klines = await getMarketKlines(symbol, timeframe, 260, provider);
+    const klines = await getMarketKlines(symbol, timeframe, 260, provider, true);
     if (klines.data.length < 30) {
       res.status(503).json({
         error: klines.warning || klines.limitation || 'Insufficient verified OHLCV candles to generate AI commentary.',
@@ -297,8 +386,15 @@ app.post('/api/ai/analyze', async (req, res) => {
       return;
     }
 
-    const mtf = await loadMtfStructure(symbol, timeframe, provider, klines.data);
-    const analysis = runDeterministicAnalysis(symbol, timeframe, klines.data, klines.source, mtf);
+    const { primary: mtf, contexts: mtfContexts } = await loadMtfContexts(symbol, timeframe, provider, klines.data);
+    const analysis = runDeterministicAnalysis(symbol, timeframe, klines.data, klines.source, mtf, {
+      lastCandleForming: klines.validation?.lastCandleForming,
+      confirmationMethod,
+      minConfirmationScore,
+      mtfContexts,
+      dataFreshness: klines.dataStatus,
+      lastUpdatedMs: klines.lastUpdated,
+    });
     const verifiedFacts = {
       symbol: analysis.symbol,
       displaySymbol: klines.displaySymbol,
@@ -355,6 +451,7 @@ app.post('/api/ai/analyze', async (req, res) => {
       deterministicSignal: {
         action: analysis.signal.action,
         direction: analysis.signal.direction,
+        signalState: analysis.signal.signalState,
         entryPrice: analysis.signal.entryPrice,
         stopLoss: analysis.signal.stopLoss,
         tp1: analysis.signal.tp1,
@@ -364,6 +461,12 @@ app.post('/api/ai/analyze', async (req, res) => {
         rr1: analysis.signal.rr1,
         rr2: analysis.signal.rr2,
         rr3: analysis.signal.rr3,
+        formingCandleExcluded: analysis.signal.formingCandleExcluded,
+        entryZone: analysis.signal.entryZone,
+        antiChase: analysis.signal.antiChase,
+        slAnchorLabel: analysis.signal.slAnchorLabel,
+        tpBasis: analysis.signal.tpBasis,
+        confirmationMethod: analysis.signal.confirmationMethod,
         validation: analysis.signal.validation,
         waitReason: analysis.signal.waitReason,
         bullishConfluences: analysis.signal.bullishConfluences,
@@ -373,7 +476,7 @@ app.post('/api/ai/analyze', async (req, res) => {
       },
     };
 
-    const interaction = await ai.interactions.create({
+    const interaction = await getAiClient().interactions.create({
       model: 'gemini-helium',
       store: false,
       system_instruction:
@@ -381,6 +484,8 @@ app.post('/api/ai/analyze', async (req, res) => {
         'STRICT RULES: Use ONLY the exact prices, indicators, levels, zones, and signal fields supplied in the JSON input. ' +
         'Never invent, adjust, or extrapolate prices, accuracy percentages, win rates, or chart patterns not present in the input. ' +
         'If dataStatus is DELAYED or HISTORICAL, explicitly note that the analysis uses delayed or historical candles. ' +
+        'If signalState is WAITING_FOR_PULLBACK, clearly explain which retracement zone anti-chase protection is waiting for. ' +
+        'If signalState is PENDING_ENTRY, describe it as a pending setup awaiting entry confirmation rather than an active trade. ' +
         'Always clarify objectively when the deterministic signal is WAIT / NO TRADE. Never give guaranteed profit claims or financial advice.',
       input: `Summarize and explain this verified deterministic market analysis JSON:\n${JSON.stringify(verifiedFacts)}`,
       response_format: {
@@ -437,6 +542,199 @@ app.post('/api/ai/analyze', async (req, res) => {
   }
 });
 
+// Strategy Lab deep historical OHLCV endpoint (real provider data only, never fabricated)
+app.get('/api/strategy-lab/history', async (req, res) => {
+  const symbol = normalizeSymbol(req.query.symbol);
+  const timeframe = normalizeTimeframe(req.query.timeframe ?? '1h');
+  const limitRaw = Number(req.query.limit ?? 1000);
+  const limit = Number.isFinite(limitRaw) ? Math.max(100, Math.min(1000, Math.floor(limitRaw))) : 1000;
+
+  if (!symbol || !timeframe) {
+    res.status(400).json({ error: 'Valid symbol and timeframe query parameters are required.' });
+    return;
+  }
+
+  const meta = MARKET_MAP.get(symbol);
+  if (!meta) {
+    res.status(404).json({ error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+
+  try {
+    if (meta.assetClass === 'CRYPTO' && meta.binanceSymbol) {
+      const result = await fetchBinanceDeepKlines(meta, timeframe, limit);
+      const candles = result.value;
+      const complete = candles.length >= Math.min(500, limit * 0.8);
+      res.json({
+        symbol: meta.symbol,
+        displaySymbol: meta.displaySymbol,
+        assetClass: meta.assetClass,
+        timeframe,
+        provider: 'binance',
+        source: 'Binance Vision API (historical OHLCV)',
+        dataStatus: result.fromCache ? 'HISTORICAL' : 'LIVE',
+        cacheState: result.fromCache ? 'cached-historical' : complete ? 'live-fetched' : 'incomplete',
+        candleCount: candles.length,
+        earliestTime: candles[0]?.time ?? 0,
+        latestTime: candles[candles.length - 1]?.time ?? 0,
+        complete,
+        candles,
+        limitation: complete
+          ? undefined
+          : `Provider returned ${candles.length} candles (requested ${limit}).`,
+        fetchedAt: result.fetchedAt,
+      });
+      return;
+    }
+
+    // Forex & Stocks fallback to existing multi-provider klines (explicitly notes free-tier limits)
+    const klines = await getMarketKlines(symbol, timeframe, Math.min(limit, 500), 'auto');
+    if (klines.data.length === 0) {
+      res.status(503).json({
+        symbol: meta.symbol,
+        displaySymbol: meta.displaySymbol,
+        assetClass: meta.assetClass,
+        timeframe,
+        provider: klines.provider,
+        source: klines.source,
+        dataStatus: 'DISCONNECTED',
+        cacheState: 'missing',
+        candleCount: 0,
+        earliestTime: 0,
+        latestTime: 0,
+        complete: false,
+        candles: [],
+        limitation: klines.limitation || klines.warning || 'No historical candles available from configured free providers.',
+        fetchedAt: Date.now(),
+      });
+      return;
+    }
+
+    const complete = klines.data.length >= Math.min(200, limit * 0.5);
+    res.json({
+      symbol: meta.symbol,
+      displaySymbol: meta.displaySymbol,
+      assetClass: meta.assetClass,
+      timeframe,
+      provider: klines.provider,
+      source: klines.source,
+      dataStatus: klines.dataStatus,
+      cacheState: klines.dataStatus === 'DELAYED' ? 'delayed' : complete ? 'cached-historical' : 'incomplete',
+      candleCount: klines.data.length,
+      earliestTime: klines.data[0].time,
+      latestTime: klines.data[klines.data.length - 1].time,
+      complete,
+      candles: klines.data,
+      limitation:
+        klines.warning ||
+        klines.limitation ||
+        (!complete
+          ? `Free provider returned ${klines.data.length} historical bars (requested ${limit}).`
+          : undefined),
+      fetchedAt: klines.lastUpdated || Date.now(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch deep historical candles.';
+    res.status(503).json({
+      symbol: meta.symbol,
+      displaySymbol: meta.displaySymbol,
+      assetClass: meta.assetClass,
+      timeframe,
+      provider: 'none',
+      source: 'Unavailable',
+      dataStatus: 'DISCONNECTED',
+      cacheState: 'missing',
+      candleCount: 0,
+      candles: [],
+      limitation: message,
+      fetchedAt: Date.now(),
+    });
+  }
+});
+
+// Optional Gemini hypothesis generator for autonomous Strategy Discovery.
+// STRICT: Returns ONLY sanitized rule definitions — never prices, win rates, or fake metrics.
+app.post('/api/strategy-lab/ai-hypotheses', async (req, res) => {
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY not configured. Deterministic strategy discovery will be used instead.',
+    });
+    return;
+  }
+
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const countRaw = Number(body.count ?? 4);
+  const count = Number.isFinite(countRaw) ? Math.max(1, Math.min(6, Math.round(countRaw))) : 4;
+  const regimesSummary = typeof body.regimesSummary === 'string' ? body.regimesSummary.slice(0, 400) : 'mixed market regimes';
+  const topStrategySummary = typeof body.topStrategySummary === 'string' ? body.topStrategySummary.slice(0, 400) : 'none yet';
+
+  try {
+    const interaction = await getAiClient().interactions.create({
+      model: 'gemini-helium',
+      store: false,
+      system_instruction:
+        'You are a quantitative strategy researcher. Propose testable rule-based trading strategy hypotheses using ONLY the exact condition IDs provided. ' +
+        'NEVER output prices, backtest metrics, win rates, profit factors, or performance promises. ' +
+        'Each strategy will be evaluated strictly by a deterministic chronological backtesting engine.',
+      input:
+        `Propose ${count} distinct trading strategy hypotheses to test on historical OHLCV data.\n` +
+        `Allowed condition IDs: ${ALL_CONDITION_IDS.join(', ')}\n` +
+        `Allowed entryPreference values: order-block, fvg, ifvg, liquidity-sweep, breakout-retest, support-resistance, ema-pullback, any-smart\n` +
+        `Allowed entryConfirmation values: candle-close, zone-rejection, touch\n` +
+        `Current regime context: ${regimesSummary}\n` +
+        `Current leading strategy summary: ${topStrategySummary}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            strategies: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  description: { type: 'string' },
+                  requiredConditions: { type: 'array', items: { type: 'string' } },
+                  bonusConditions: { type: 'array', items: { type: 'string' } },
+                  minScore: { type: 'number' },
+                  entryPreference: { type: 'string' },
+                  entryConfirmation: { type: 'string' },
+                  tp3R: { type: 'number' },
+                },
+                required: ['name', 'requiredConditions', 'bonusConditions', 'entryPreference', 'entryConfirmation'],
+              },
+            },
+          },
+          required: ['strategies'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'Empty AI hypothesis response.' });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText) as { strategies?: Record<string, unknown>[] };
+    const rawList = Array.isArray(parsed.strategies) ? parsed.strategies : [];
+    const sanitized = rawList
+      .map((item, idx) => sanitizeAiStrategyHypothesis(item, idx))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    res.json({
+      strategies: sanitized,
+      model: 'gemini-helium',
+      generatedAt: Date.now(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to generate AI hypotheses.';
+    res.status(500).json({ error: message });
+  }
+});
+
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API route not found.' });
 });
@@ -444,6 +742,7 @@ app.use('/api', (_req, res) => {
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -493,4 +792,7 @@ async function startServer() {
   });
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

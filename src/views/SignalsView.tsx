@@ -15,7 +15,16 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { SavedSignalRecord, SignalLifecycleStatus, SignalSetup, Timeframe } from '../types/trading';
+import type {
+  EntryConfirmationMethod,
+  SavedSignalRecord,
+  SignalDiagnostics,
+  SignalLifecycleStatus,
+  SignalSetup,
+  Timeframe,
+} from '../types/trading';
+import type { SeparatedSignalStore } from '../lib/signalStore';
+import { SignalDiagnosticsPanel } from '../components/SignalDiagnosticsPanel';
 import { MARKET_MAP, TIMEFRAMES } from '../lib/markets';
 import { formatDateTime, formatInstrumentPrice, formatTimeframeLabel } from '../lib/formatters';
 import { formatLifecycleLabel } from '../lib/engines/signalLifecycleTracker';
@@ -29,6 +38,8 @@ interface SignalsViewProps {
   signal: SignalSetup | null;
   signalIsHistorical: boolean;
   signalHistory: SignalSetup[];
+  signalBuckets?: SeparatedSignalStore;
+  diagnostics?: SignalDiagnostics | null;
   showPositionBox: boolean;
   onTogglePositionBox: () => void;
   onViewOnChart: () => void;
@@ -36,11 +47,16 @@ interface SignalsViewProps {
   signalError: string | null;
   canRunAnalysis: boolean;
   onRunAnalysis: () => Promise<void>;
+  confirmationMethod?: EntryConfirmationMethod;
+  onConfirmationMethodChange?: (method: EntryConfirmationMethod) => void;
   savedSignals: SavedSignalRecord[];
   isSignedIn: boolean;
   onSaveSignal: () => Promise<void>;
   onDeleteSavedSignal: (id: string) => Promise<void>;
   onSignInPrompt: () => Promise<void>;
+  activeStrategyName?: string;
+  activeStrategyVersion?: string;
+  onOpenStrategyLab?: () => void;
 }
 
 function lifecycleBadgeClass(status?: SignalLifecycleStatus): string {
@@ -50,14 +66,18 @@ function lifecycleBadgeClass(status?: SignalLifecycleStatus): string {
     case 'TP1_HIT':
       return 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
     case 'STOP_LOSS_HIT':
-    case 'INVALIDATED':
       return 'text-red-300 border-red-500/40 bg-red-500/10';
+    case 'INVALIDATED':
+      return 'text-slate-300 border-slate-500/40 bg-slate-500/10';
     case 'ENTRY_TRIGGERED':
+    case 'ACTIVE':
       return 'text-sky-300 border-sky-500/40 bg-sky-500/10';
+    case 'WAITING_FOR_ENTRY':
+    case 'ANALYZING':
     case 'EXPIRED':
       return 'text-amber-300 border-amber-500/40 bg-amber-500/10';
     default:
-      return 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10';
+      return 'text-amber-300 border-amber-500/30 bg-amber-500/10';
   }
 }
 
@@ -70,6 +90,8 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
   signal,
   signalIsHistorical,
   signalHistory,
+  signalBuckets,
+  diagnostics = null,
   showPositionBox,
   onTogglePositionBox,
   onViewOnChart,
@@ -77,14 +99,29 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
   signalError,
   canRunAnalysis,
   onRunAnalysis,
+  confirmationMethod = 'candle-close',
+  onConfirmationMethodChange,
   savedSignals,
   isSignedIn,
   onSaveSignal,
   onDeleteSavedSignal,
   onSignInPrompt,
+  activeStrategyName,
+  activeStrategyVersion,
+  onOpenStrategyLab,
 }) => {
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [historyTab, setHistoryTab] = useState<'all' | 'active' | 'pending' | 'completed' | 'historical'>('all');
+
+  const bucketedSignals: SignalSetup[] = (() => {
+    if (!signalBuckets) return signalHistory;
+    if (historyTab === 'active') return Object.values(signalBuckets.active).sort((a, b) => b.generatedAt - a.generatedAt);
+    if (historyTab === 'pending') return Object.values(signalBuckets.pending).sort((a, b) => b.generatedAt - a.generatedAt);
+    if (historyTab === 'completed') return signalBuckets.completed;
+    if (historyTab === 'historical') return signalBuckets.historical;
+    return signalHistory;
+  })();
 
   const handleSave = async () => {
     if (!signal) return;
@@ -118,6 +155,15 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
           <p className="text-xs text-[#8b95a7] mt-0.5">
             Signals are generated only when you click Run AI Analysis. Valid setups automatically draw a TradingView-style Position Box on your chart.
           </p>
+          {activeStrategyName && (
+            <button
+              type="button"
+              onClick={onOpenStrategyLab}
+              className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition"
+            >
+              <span>Using Validated Strategy: {activeStrategyName} v{activeStrategyVersion || '1.0.0'}</span>
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -136,6 +182,19 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
               </button>
             ))}
           </div>
+
+          {onConfirmationMethodChange && (
+            <select
+              value={confirmationMethod}
+              onChange={(e) => onConfirmationMethodChange(e.target.value as EntryConfirmationMethod)}
+              aria-label="Entry confirmation method"
+              className="rounded-lg bg-[#0e1118] border border-[#1e2533] px-2.5 py-1.5 text-xs text-[#cbd5e1] focus:outline-none focus:border-emerald-500/50"
+            >
+              <option value="candle-close">Confirm: Candle Close</option>
+              <option value="zone-rejection">Confirm: Zone Rejection</option>
+              <option value="touch">Confirm: Zone Touch</option>
+            </select>
+          )}
 
           <button
             type="button"
@@ -217,7 +276,22 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                   </span>
                   {isActionable && lc && (
                     <span className={`px-1.5 py-0.5 rounded text-[10px] border ${lifecycleBadgeClass(lc.status)}`}>
-                      {formatLifecycleLabel(lc.status)}
+                      {lc.invalidatedBeforeEntry ? 'INVALIDATED (PRE-ENTRY)' : formatLifecycleLabel(lc.status)}
+                    </span>
+                  )}
+                  {signal.signalState === 'WAITING_FOR_PULLBACK' && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] border text-amber-300 border-amber-500/40 bg-amber-500/10">
+                      WAITING FOR PULLBACK
+                    </span>
+                  )}
+                  {lc?.isAmbiguousOutcome && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] border text-amber-300 border-amber-500/40 bg-amber-500/10">
+                      AMBIGUOUS BAR
+                    </span>
+                  )}
+                  {signal.formingCandleExcluded && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] border border-[#2a3448] text-[#94a3b8]">
+                      CLOSED CANDLES ONLY
                     </span>
                   )}
                 </div>
@@ -235,10 +309,16 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     }`}
                   >
                     {signal.action === 'BUY'
-                      ? 'BUY / LONG'
+                      ? lc?.entryTriggered
+                        ? 'ACTIVE LONG'
+                        : 'PENDING LONG'
                       : signal.action === 'SELL'
-                        ? 'SELL / SHORT'
-                        : 'WAIT / NO TRADE'}
+                        ? lc?.entryTriggered
+                          ? 'ACTIVE SHORT'
+                          : 'PENDING SHORT'
+                        : signal.signalState === 'WAITING_FOR_PULLBACK'
+                          ? 'WAITING FOR PULLBACK'
+                          : 'WAIT / NO TRADE'}
                   </span>
                 </div>
               </div>
@@ -277,25 +357,76 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
 
             {/* Exact 5 Trade Levels + Per-Target R:R */}
             {signal.action === 'WAIT' ? (
-              <div className="rounded-lg border border-amber-500/25 bg-[#080a0f] p-4 space-y-1.5">
-                <div className="text-xs font-semibold text-amber-300">No Position Box Drawn — WAIT / NO TRADE</div>
+              <div className="rounded-lg border border-amber-500/25 bg-[#080a0f] p-4 space-y-2.5">
+                <div className="text-xs font-semibold text-amber-300">
+                  {signal.signalState === 'WAITING_FOR_PULLBACK'
+                    ? 'Anti-Chase Protection Active — WAITING FOR PULLBACK'
+                    : 'No Position Box Drawn — WAIT / NO TRADE'}
+                </div>
                 <p className="text-xs text-[#cbd5e1] leading-relaxed">
                   {signal.waitReason || signal.rationale}
                 </p>
+                {signal.antiChase && signal.antiChase.waitingZoneLow !== undefined && signal.antiChase.waitingZoneHigh !== undefined && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 font-mono text-[11px]">
+                    <div className="rounded bg-[#0e1118] border border-amber-500/25 p-2">
+                      <div className="text-[10px] font-sans text-amber-300/90">Waiting Zone</div>
+                      <div className="text-[#e6eaf2] mt-0.5">
+                        {formatInstrumentPrice(signal.antiChase.waitingZoneLow, symbol)} – {formatInstrumentPrice(signal.antiChase.waitingZoneHigh, symbol)}
+                      </div>
+                      <div className="text-[10px] font-sans text-[#8b95a7] truncate">
+                        {signal.antiChase.waitingZoneLabel}
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-2">
+                      <div className="text-[10px] font-sans text-[#8b95a7]">Distance / ATR</div>
+                      <div className="text-[#e6eaf2] mt-0.5">{signal.antiChase.distanceInAtr.toFixed(2)}× ATR</div>
+                      <div className="text-[10px] font-sans text-[#8b95a7]">
+                        Max {signal.antiChase.maxAllowedAtr}× ATR
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-2">
+                      <div className="text-[10px] font-sans text-[#8b95a7]">Displacement</div>
+                      <div className="text-[#e6eaf2] mt-0.5">{signal.antiChase.displacementInAtr.toFixed(2)}× ATR</div>
+                      <div className="text-[10px] font-sans text-[#8b95a7]">
+                        Candle body {signal.antiChase.lastCandleBodyInAtr.toFixed(2)}× ATR
+                      </div>
+                    </div>
+                  </div>
+                )}
                 <p className="text-[11px] text-[#8b95a7]">
-                  Entry, Stop Loss, and Take Profit levels are intentionally omitted when confirmation is insufficient.
+                  Artificial Entry, Stop Loss, and Take Profit levels are intentionally withheld until a valid retracement and confirmation occur.
                 </p>
               </div>
             ) : (
               <>
+                {signal.entryZone && (
+                  <div className="rounded-lg border border-[#1e2533] bg-[#080a0f] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="text-[#cbd5e1]">
+                      <span className="text-amber-300 font-medium">{signal.entryZone.label}:</span>{' '}
+                      <span className="font-mono">
+                        {formatInstrumentPrice(signal.entryZone.low, symbol)} – {formatInstrumentPrice(signal.entryZone.high, symbol)}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-[#8b95a7] uppercase">
+                      Confirm: {(signal.confirmationMethod || 'candle-close').replace('-', ' ')}
+                    </span>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 font-mono tabular-nums">
-                  <div className="rounded-lg bg-[#080a0f] border border-sky-500/35 p-3">
-                    <div className="text-[11px] text-sky-300 font-sans">1. ENTRY</div>
+                  <div className={`rounded-lg bg-[#080a0f] border p-3 ${lc?.entryTriggered ? 'border-sky-500/45' : 'border-amber-500/40'}`}>
+                    <div className={`text-[11px] font-sans ${lc?.entryTriggered ? 'text-sky-300' : 'text-amber-300'}`}>
+                      {lc?.entryTriggered ? '1. ACTUAL ENTRY' : '1. PLANNED ENTRY'}
+                    </div>
                     <div className="mt-1 text-base font-semibold text-[#e6eaf2]">
-                      {formatInstrumentPrice(signal.entryPrice, symbol)}
+                      {formatInstrumentPrice(
+                        lc?.entryTriggered && lc.actualEntryPrice ? lc.actualEntryPrice : signal.entryPrice,
+                        symbol
+                      )}
                     </div>
                     <div className="text-[10px] text-[#8b95a7] mt-0.5">
-                      {lc?.entryTriggered ? 'Triggered' : 'Pending fill'}
+                      {lc?.entryTriggered
+                        ? `Triggered (plan ${formatInstrumentPrice(signal.entryPrice, symbol)})`
+                        : 'Pending confirmation'}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#080a0f] border border-red-500/35 p-3">
@@ -303,8 +434,12 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     <div className="mt-1 text-base font-semibold text-red-400">
                       {formatInstrumentPrice(signal.stopLoss, symbol)}
                     </div>
-                    <div className="text-[10px] text-[#8b95a7] mt-0.5">
-                      {lc?.slHit ? 'STOP HIT' : 'Risk boundary'}
+                    <div className="text-[10px] text-[#8b95a7] mt-0.5 truncate" title={signal.slAnchorLabel}>
+                      {lc?.slHit
+                        ? 'STOP HIT'
+                        : lc?.invalidatedBeforeEntry
+                          ? 'Invalidated pre-entry (not SL hit)'
+                          : signal.slAnchorLabel || 'Invalidation buffer'}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#080a0f] border border-emerald-500/25 p-3">
@@ -312,7 +447,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     <div className="mt-1 text-base font-semibold text-emerald-400">
                       {formatInstrumentPrice(signal.tp1, symbol)}
                     </div>
-                    <div className="text-[10px] text-[#8b95a7] mt-0.5">
+                    <div className="text-[10px] text-[#8b95a7] mt-0.5 truncate" title={signal.tpBasis?.tp1}>
                       R:R 1:{signal.rr1 ?? '—'}{lc?.tp1Hit ? ' · HIT' : ''}
                     </div>
                   </div>
@@ -321,7 +456,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     <div className="mt-1 text-base font-semibold text-emerald-400">
                       {formatInstrumentPrice(signal.tp2, symbol)}
                     </div>
-                    <div className="text-[10px] text-[#8b95a7] mt-0.5">
+                    <div className="text-[10px] text-[#8b95a7] mt-0.5 truncate" title={signal.tpBasis?.tp2}>
                       R:R 1:{signal.rr2 ?? signal.riskReward}{lc?.tp2Hit ? ' · HIT' : ''}
                     </div>
                   </div>
@@ -330,7 +465,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     <div className="mt-1 text-base font-semibold text-emerald-300">
                       {formatInstrumentPrice(signal.tp3, symbol)}
                     </div>
-                    <div className="text-[10px] text-[#8b95a7] mt-0.5">
+                    <div className="text-[10px] text-[#8b95a7] mt-0.5 truncate" title={signal.tpBasis?.tp3}>
                       R:R 1:{signal.rr3 ?? '—'}{lc?.tp3Hit ? ' · HIT' : ''}
                     </div>
                   </div>
@@ -346,6 +481,91 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                       {signal.action === 'BUY' ? 'SL < E < TP1..3' : 'TP3..1 < E < SL'}
                     </div>
                   </div>
+                </div>
+
+                {/* Signal Quality & Transparency Summary */}
+                <div className="rounded-lg bg-[#080a0f] border border-[#1a2130] p-3 space-y-2.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-[#e6eaf2]">
+                        {signal.strategyName || `${formatTimeframeLabel(signal.timeframe)} Strategy`}
+                      </span>
+                      {signal.strategyVersion && (
+                        <span className="font-mono text-[10px] text-[#8b95a7]">v{signal.strategyVersion}</span>
+                      )}
+                      {signal.strategyBacktest?.verified ? (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-emerald-500/35 bg-emerald-500/10 text-emerald-300">
+                          OOS VERIFIED
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-amber-500/35 bg-amber-500/10 text-amber-300">
+                          UNTESTED BASELINE
+                        </span>
+                      )}
+                    </div>
+                    {typeof signal.confidenceScore === 'number' && (
+                      <span className="font-mono text-[10px] text-sky-300">
+                        Confidence: {signal.confidenceScore}% ({signal.confidenceLabel || 'LOW'})
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px]">
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-1.5">
+                      <div className="text-[#8b95a7] font-sans">Market Regime</div>
+                      <div className="text-[#e6eaf2] mt-0.5 truncate">{signal.marketRegime || 'analyzing'}</div>
+                    </div>
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-1.5">
+                      <div className="text-[#8b95a7] font-sans">Backtest Win Rate</div>
+                      <div className="text-[#e6eaf2] mt-0.5">
+                        {signal.strategyBacktest?.verified
+                          ? `${signal.strategyBacktest.winRate.toFixed(1)}%`
+                          : 'Untested'}
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-1.5">
+                      <div className="text-[#8b95a7] font-sans">Trades Tested</div>
+                      <div className="text-[#e6eaf2] mt-0.5">
+                        {signal.strategyBacktest
+                          ? `${signal.strategyBacktest.totalTradesTested} (OOS ${signal.strategyBacktest.oosTrades})`
+                          : '0'}
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#0e1118] border border-[#1e2533] p-1.5">
+                      <div className="text-[#8b95a7] font-sans">MTF Context</div>
+                      <div className="text-[#e6eaf2] mt-0.5 truncate">
+                        {signal.mtfContexts && signal.mtfContexts.length > 0
+                          ? signal.mtfContexts.map((c) => `${c.higherTimeframe?.toUpperCase()}:${c.trend.slice(0, 4)}`).join(' · ')
+                          : 'LTF only'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {((signal.supportingReasons && signal.supportingReasons.length > 0) ||
+                    (signal.invalidationReasons && signal.invalidationReasons.length > 0)) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5 text-[10px]">
+                      {signal.supportingReasons && signal.supportingReasons.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-emerald-300 font-semibold">Supporting Factors</div>
+                          <ul className="text-[#94a3b8] space-y-0.5">
+                            {signal.supportingReasons.slice(0, 4).map((r, i) => (
+                              <li key={i}>• {r}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {signal.invalidationReasons && signal.invalidationReasons.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-red-300 font-semibold">Invalidation Risks</div>
+                          <ul className="text-[#94a3b8] space-y-0.5">
+                            {signal.invalidationReasons.slice(0, 3).map((r, i) => (
+                              <li key={i}>• {r}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Independent Target Hit Lifecycle Strip */}
@@ -472,18 +692,49 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
         </div>
       ) : null}
 
-      {/* Local Session Signal History (preserves prior signals when replaced!) */}
+      {/* Developer Signal Engine Diagnostics Panel */}
+      <SignalDiagnosticsPanel
+        diagnostics={signal?.diagnostics ?? diagnostics}
+        timeframe={timeframe}
+        timeZone={timeZone}
+      />
+
+      {/* Separated Signal Storage: Active / Pending / Completed / Historical */}
       {signalHistory.length > 0 && (
         <div className="rounded-xl border border-[#1e2533] bg-[#0e1118] overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-[#1e2533] flex items-center justify-between">
+          <div className="px-5 py-3.5 border-b border-[#1e2533] flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[#e6eaf2]">Signal History & Lifecycle</h3>
-            <span className="text-xs text-[#8b95a7] font-mono tabular-nums">{signalHistory.length} recorded</span>
+            <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono">
+              {(
+                [
+                  ['all', `ALL (${signalHistory.length})`],
+                  ['active', `ACTIVE (${signalBuckets ? Object.keys(signalBuckets.active).length : 0})`],
+                  ['pending', `PENDING (${signalBuckets ? Object.keys(signalBuckets.pending).length : 0})`],
+                  ['completed', `DONE (${signalBuckets ? signalBuckets.completed.length : 0})`],
+                  ['historical', `HIST (${signalBuckets ? signalBuckets.historical.length : 0})`],
+                ] as const
+              ).map(([tabId, label]) => (
+                <button
+                  key={tabId}
+                  type="button"
+                  onClick={() => setHistoryTab(tabId)}
+                  className={`px-2 py-1 rounded border transition ${
+                    historyTab === tabId
+                      ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[#1e2533] bg-[#080a0f] text-[#8b95a7] hover:text-[#e6eaf2]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="text-[#8b95a7] border-b border-[#1e2533] bg-[#0a0d14]">
                 <tr>
                   <th className="text-left px-4 py-2.5 font-medium">Pair / TF</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Bucket</th>
                   <th className="text-left px-4 py-2.5 font-medium">Signal</th>
                   <th className="text-left px-4 py-2.5 font-medium">Status</th>
                   <th className="text-right px-4 py-2.5 font-medium">Entry</th>
@@ -493,12 +744,18 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#141923] font-mono tabular-nums">
-                {signalHistory.slice(0, 12).map((h) => {
+                {bucketedSignals.slice(0, 15).map((h) => {
                   const sym = h.symbol || symbol;
+                  const bucketLabel = h.signalBucket || (h.action === 'WAIT' ? 'HISTORICAL' : 'PENDING_ENTRY');
                   return (
                     <tr key={h.id || `${sym}-${h.generatedAt}`} className="hover:bg-[#121722]">
                       <td className="px-4 py-2.5 text-[#e6eaf2] whitespace-nowrap">
                         {h.displaySymbol || MARKET_MAP.get(sym)?.displaySymbol || sym} · {formatTimeframeLabel(h.timeframe)}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <span className="px-1.5 py-0.5 rounded text-[10px] border border-[#2a3448] text-[#94a3b8]">
+                          {bucketLabel}
+                        </span>
                       </td>
                       <td
                         className={`px-4 py-2.5 font-semibold whitespace-nowrap ${
@@ -509,7 +766,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                               : 'text-amber-300'
                         }`}
                       >
-                        {h.action === 'BUY' ? 'LONG' : h.action === 'SELL' ? 'SHORT' : 'WAIT'}
+                        {h.action === 'BUY' ? 'LONG' : h.action === 'SELL' ? 'SHORT' : h.signalState === 'WAITING_FOR_PULLBACK' ? 'PULLBACK' : 'WAIT'}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <span
@@ -539,6 +796,13 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                     </tr>
                   );
                 })}
+                {bucketedSignals.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-5 text-center text-[#8b95a7] font-sans">
+                      No signals in this bucket.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

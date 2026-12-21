@@ -9,16 +9,19 @@ import type {
   SwingPoint,
   Timeframe,
   TrendLineAnchor,
-} from '../../types/trading';
-import { calculateEMA } from './technicalIndicatorEngine';
+} from '../../types/trading.ts';
+import { calculateEMA } from './technicalIndicatorEngine.ts';
 
 export function getHigherTimeframe(tf: Timeframe): Timeframe | null {
   switch (tf) {
     case '1m':
+      return '5m';
     case '5m':
       return '15m';
     case '15m':
+      return '1h';
     case '30m':
+      return '1h';
     case '1h':
       return '4h';
     case '4h':
@@ -27,6 +30,27 @@ export function getHigherTimeframe(tf: Timeframe): Timeframe | null {
       return '1w';
     case '1w':
       return null;
+  }
+}
+
+export function getContextualHigherTimeframes(tf: Timeframe): Timeframe[] {
+  switch (tf) {
+    case '1m':
+      return ['5m', '15m'];
+    case '5m':
+      return ['15m', '1h'];
+    case '15m':
+      return ['1h', '4h'];
+    case '30m':
+      return ['1h', '4h'];
+    case '1h':
+      return ['4h', '1d'];
+    case '4h':
+      return ['1d', '1w'];
+    case '1d':
+      return ['1w'];
+    case '1w':
+      return [];
   }
 }
 
@@ -176,8 +200,8 @@ export function detectLiquiditySweeps(
   return sweeps.slice(-6);
 }
 
-export function detectFVGs(candles: Candle[], atr: number | null): FairValueGap[] {
-  const minGap = atr ? atr * 0.12 : 0;
+export function detectFVGs(candles: Candle[], atr: number | null, minAtrRatio = 0.12): FairValueGap[] {
+  const minGap = atr ? atr * minAtrRatio : 0;
   const fvgs: FairValueGap[] = [];
   const start = Math.max(2, candles.length - 140);
 
@@ -236,10 +260,10 @@ export function detectFVGs(candles: Candle[], atr: number | null): FairValueGap[
   return fvgs;
 }
 
-export function detectOrderBlocks(candles: Candle[], atr: number | null): OrderBlock[] {
+export function detectOrderBlocks(candles: Candle[], atr: number | null, impulseAtrRatio = 1.45): OrderBlock[] {
   const blocks: OrderBlock[] = [];
   const start = Math.max(2, candles.length - 120);
-  const impulseThreshold = atr ? atr * 1.45 : 0;
+  const impulseThreshold = atr ? atr * impulseAtrRatio : 0;
 
   for (let i = start; i < candles.length - 2; i++) {
     const prev = candles[i];
@@ -331,13 +355,13 @@ export function clusterLevels(
   const lows = swings.filter((s) => s.type === 'low');
 
   const resistances = cluster(
-    highs.filter((h) => h.price >= currentPrice * 0.995),
+    highs.filter((h) => h.price >= currentPrice * (1 - tolerancePct)),
     'resistance',
     'RES'
   ).slice(0, 3);
 
   const supports = cluster(
-    lows.filter((l) => l.price <= currentPrice * 1.005),
+    lows.filter((l) => l.price <= currentPrice * (1 + tolerancePct)),
     'support',
     'SUP'
   ).slice(0, 3);
@@ -395,15 +419,23 @@ export function computeTrendLines(swings: SwingPoint[]): TrendLineAnchor[] {
   return lines;
 }
 
-export function evaluatePremiumDiscount(candles: Candle[], currentPrice: number) {
-  const lookbackRange = candles.slice(-60);
+export function evaluatePremiumDiscount(
+  candles: Candle[],
+  currentPrice: number,
+  rangeLookback = 60,
+  eqBandRatio = 0.08
+) {
+  const lookbackRange = candles.slice(-rangeLookback);
   const rangeHigh = lookbackRange.length ? Math.max(...lookbackRange.map((c) => c.high)) : currentPrice;
   const rangeLow = lookbackRange.length ? Math.min(...lookbackRange.map((c) => c.low)) : currentPrice;
   const equilibrium = (rangeHigh + rangeLow) / 2;
+  const rangeHeight = Math.max(rangeHigh - rangeLow, 0);
+  // Relative dead-zone around equilibrium (fixes 1M/5M being permanently stuck in equilibrium!)
+  const halfBand = rangeHeight > 0 ? rangeHeight * eqBandRatio : equilibrium * 0.001;
   const zone: 'premium' | 'discount' | 'equilibrium' =
-    currentPrice > equilibrium * 1.005
+    currentPrice > equilibrium + halfBand
       ? 'premium'
-      : currentPrice < equilibrium * 0.995
+      : currentPrice < equilibrium - halfBand
         ? 'discount'
         : 'equilibrium';
   return { rangeHigh, rangeLow, equilibrium, zone };
